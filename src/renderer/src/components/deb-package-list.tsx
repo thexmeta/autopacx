@@ -2,7 +2,12 @@
 // Copyright (c) 2024 PlebOne
 
 import { lazy, Suspense, useMemo, useState, type JSX } from 'react'
-import type { BatchOperationResultWire } from '@core/index'
+import {
+  applyFilter,
+  compareByName,
+  type BatchOperationResultWire,
+  type ItemFilter
+} from '@core/index'
 import type { TrackedDebPackage } from '@core/models/tracked-deb-package'
 import { useActions } from '@renderer/src/hooks/use-actions'
 import { useDebPackages } from '@renderer/src/hooks/use-deb-packages'
@@ -10,7 +15,15 @@ import { BatchActionBar } from './batch-action-bar'
 import { DialogFallback } from './lazy-dialog'
 import { useNotifications } from './notifications'
 import { SearchField } from './search-field'
-import { Badge, Button, ConfirmDialog, EmptyState, IconButton, Spinner } from './ui'
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  EmptyState,
+  IconButton,
+  SegmentedControl,
+  Spinner
+} from './ui'
 
 // Detail/edit surfaces are split into their own chunks and fetched on demand.
 const DebDetailsDialog = lazy(() =>
@@ -198,6 +211,7 @@ export function DebPackageList(): JSX.Element {
   const { notify } = useNotifications()
 
   const [query, setQuery] = useState('')
+  const [filter, setFilter] = useState<ItemFilter>('all')
   const [multiSelect, setMultiSelect] = useState(false)
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set())
   const [editPkg, setEditPkg] = useState<TrackedDebPackage | null>(null)
@@ -206,9 +220,19 @@ export function DebPackageList(): JSX.Element {
   const packages = useMemo(() => data ?? [], [data])
   const visiblePackages = useMemo(() => {
     const needle = query.trim().toLowerCase()
-    if (needle.length === 0) return packages
-    return packages.filter((pkg) => searchText(pkg).includes(needle))
-  }, [packages, query])
+    const searched =
+      needle.length === 0 ? packages : packages.filter((pkg) => searchText(pkg).includes(needle))
+    const filtered = applyFilter(searched, filter, {
+      isInstalled: (pkg) => pkg.installedVersion != null,
+      hasUpdate: (pkg) => pkg.hasUpdate
+    })
+    return filtered.sort((a, b) =>
+      compareByName(
+        { displayName: a.effectiveDisplayName },
+        { displayName: b.effectiveDisplayName }
+      )
+    )
+  }, [packages, query, filter])
 
   const selectedPackages = visiblePackages.filter((pkg) => selectedKeys.has(pkgKey(pkg)))
   const batchBusy = batchInstall.isPending || batchDelete.isPending || batchUpdate.isPending
@@ -296,6 +320,16 @@ export function DebPackageList(): JSX.Element {
           value={query}
           onChange={setQuery}
           placeholder="Search packages by name or URL…"
+        />
+        <SegmentedControl
+          ariaLabel="Filter deb packages"
+          value={filter}
+          onChange={setFilter}
+          options={[
+            { value: 'all', label: 'All' },
+            { value: 'installed', label: 'Installed' },
+            { value: 'updates', label: 'Updates available' }
+          ]}
         />
         <Button
           variant={multiSelect ? 'default' : 'ghost'}
