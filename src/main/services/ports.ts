@@ -47,6 +47,7 @@ export interface GitHubLike {
       readonly assetFilterPattern?: string
       readonly tagPrefix?: string
       readonly architectures?: readonly string[]
+      readonly app?: TrackedApp | null
     }
   ): Promise<GithubReleaseAssets>
   searchRepositories(query: string, options?: SearchRepositoriesOptions): Promise<RepoSearchResult>

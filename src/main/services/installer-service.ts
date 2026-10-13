@@ -1269,6 +1269,27 @@ export class InstallerService {
     // Hidden files and documentation/metadata names are never binaries.
     if (basename.startsWith('.')) return null
     if (NON_BINARY_BASENAMES.has(basename)) return null
+    // Dotted arch-suffixed binaries (e.g. `prock.x86_64`): a trailing
+    // platform token from the closed set is the binary signal. The stem must
+    // otherwise be extensionless and not denylisted, so metadata such as
+    // `latest.json` or `latest.x86_64` still returns null. The signal is
+    // evaluated through hasBinaryNameSignal on the hyphen-joined stem+token
+    // (`basename` is already lowercased, so the match is case-insensitive),
+    // keeping a single binary-name rule.
+    const archSuffix = basename.match(/^(.+)\.(x86_64|x86-64|amd64|aarch64|arm64)$/)
+    if (archSuffix != null) {
+      const stem = archSuffix[1]
+      if (
+        stem.length > 0 &&
+        !stem.includes('.') &&
+        !stem.startsWith('.') &&
+        !NON_BINARY_BASENAMES.has(stem) &&
+        hasBinaryNameSignal(`${stem}-${archSuffix[2]}`, options.app ?? null)
+      ) {
+        return InstallType.binary
+      }
+      return null
+    }
     if (!basename.includes('.')) {
       return hasBinaryNameSignal(basename, options.app ?? null) ? InstallType.binary : null
     }

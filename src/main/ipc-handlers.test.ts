@@ -1132,9 +1132,15 @@ describe('getGithubReleaseAssets', () => {
       { repoOwner: 'o', repoName: 'r', includePrerelease: true }
     ])
 
-    expect(h.github.getGithubReleaseAssets).toHaveBeenCalledWith('o', 'r', {
-      includePrerelease: true
-    })
+    expect(h.github.getGithubReleaseAssets).toHaveBeenCalledWith(
+      'o',
+      'r',
+      expect.objectContaining({ includePrerelease: true })
+    )
+    const passed = vi.mocked(h.github.getGithubReleaseAssets).mock.calls[0]?.[2] as
+      | { app?: unknown }
+      | undefined
+    expect(passed?.app).toMatchObject({ repoOwner: 'o', repoName: 'r' })
     expect(returned).toBe(result)
   })
 
@@ -1148,9 +1154,11 @@ describe('getGithubReleaseAssets', () => {
 
     await h.handlers.getGithubReleaseAssets([{ repoOwner: 'o', repoName: 'r' }])
 
-    expect(h.github.getGithubReleaseAssets).toHaveBeenCalledWith('o', 'r', {
-      includePrerelease: false
-    })
+    expect(h.github.getGithubReleaseAssets).toHaveBeenCalledWith(
+      'o',
+      'r',
+      expect.objectContaining({ includePrerelease: false })
+    )
   })
 
   it('rejects a blank repo owner before calling the service', async () => {

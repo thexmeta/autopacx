@@ -4,8 +4,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import { InstallType } from '@core/models/install-type'
 import { Release, ReleaseAsset, parseReleases } from '@core/models/release'
+import { TrackedApp } from '@core/models/tracked-app'
 import { GitHubRateLimitError, GitHubService } from './github-service'
 import type { HttpClient, HttpRequestInit, HttpResponse } from './http'
+import { InstallerService } from './installer-service'
 
 /**
  * Ported from `test/services/github_service_filter_test.dart` (12 tests).
@@ -714,5 +716,112 @@ describe('GitHubService getGithubReleaseAssets', () => {
     await expect(service.getGithubReleaseAssets('', 'r')).rejects.toThrow(/owner/)
     await expect(service.getGithubReleaseAssets('o', 'a/b')).rejects.toThrow(/name/)
     expect(request).not.toHaveBeenCalled()
+  })
+})
+
+describe('GitHubService filterAssets dialog default glob-plus-arch combo', () => {
+  /**
+   * The production classifier behind the service adapter, so the
+   * app-matched-binary differential (binary with app, null without) is the
+   * real one rather than a stubbed copy of it.
+   */
+  const installer = new InstallerService()
+
+  function classify(filename: string, app?: TrackedApp | null): InstallType | null {
+    return installer.identifyAssetType(filename, { app: app ?? null })
+  }
+
+  function service(): GitHubService {
+    return new GitHubService({
+      httpClient: stubHttp(async () => {
+        throw new Error('HTTP must not be called by this test')
+      }).client,
+      identifyAssetType: classify
+    })
+  }
+
+  function trackedApp(repoName: string, displayName: string): TrackedApp {
+    return new TrackedApp({
+      repoOwner: 'o',
+      repoName,
+      displayName,
+      createdAt: new Date('2026-01-01T00:00:00Z')
+    })
+  }
+
+  /** The add/edit dialog seeds `*<arch>*` plus `[<arch>]` by default. */
+  const defaultCombo = { assetFilterPattern: '*amd64*', architectures: ['amd64'] }
+
+  it('retains the bare taskwire binary and the AppImage under the default combo with app', () => {
+    const release = createRelease({
+      assets: [
+        createAsset('taskwire'),
+        createAsset('Taskwire-x86_64.AppImage'),
+        createAsset('taskwire-darwin-amd64.tar.gz'),
+        createAsset('Taskwire-2.0.1.flatpak')
+      ]
+    })
+
+    const result = service().filterAssets(release, {
+      ...defaultCombo,
+      app: trackedApp('taskwire', 'Taskwire')
+    })
+
+    expect(result.map((asset) => asset.name)).toEqual([
+      'taskwire',
+      'Taskwire-x86_64.AppImage'
+    ])
+  })
+
+  it('drops the bare binary without app but keeps the alias-matched AppImage', () => {
+    const release = createRelease({
+      assets: [createAsset('taskwire'), createAsset('Taskwire-x86_64.AppImage')]
+    })
+
+    const result = service().filterAssets(release, { ...defaultCombo })
+
+    expect(result.map((asset) => asset.name)).toEqual(['Taskwire-x86_64.AppImage'])
+  })
+
+  it('retains prock.x86_64 under the default combo with app', () => {
+    const release = createRelease({ assets: [createAsset('prock.x86_64')] })
+
+    const result = service().filterAssets(release, {
+      ...defaultCombo,
+      app: trackedApp('prock', 'prock')
+    })
+
+    expect(result.map((asset) => asset.name)).toEqual(['prock.x86_64'])
+  })
+
+  it('still excludes unrelated-arch assets under the default combo with app', () => {
+    const release = createRelease({
+      assets: [
+        createAsset('taskwire'),
+        createAsset('tool-arm64.deb'),
+        createAsset('tool-arm64.tar.gz')
+      ]
+    })
+
+    const result = service().filterAssets(release, {
+      ...defaultCombo,
+      app: trackedApp('taskwire', 'Taskwire')
+    })
+
+    expect(result.map((asset) => asset.name)).toEqual(['taskwire'])
+  })
+
+  it('keeps non-arch globs literal: a *.deb glob still drops the bare binary with app', () => {
+    const release = createRelease({
+      assets: [createAsset('taskwire'), createAsset('tool-amd64.deb')]
+    })
+
+    const result = service().filterAssets(release, {
+      assetFilterPattern: '*.deb',
+      architectures: ['amd64'],
+      app: trackedApp('taskwire', 'Taskwire')
+    })
+
+    expect(result.map((asset) => asset.name)).toEqual(['tool-amd64.deb'])
   })
 })

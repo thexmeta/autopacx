@@ -484,11 +484,35 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
 
     getGithubReleaseAssets: async (args) => {
       const [input] = GetGithubReleaseAssetsArgsSchema.parse(args)
+      // The picker classifier needs the same app context as the install gate
+      // (`AppService.install`): a bare executable matching the app (e.g.
+      // `taskwire` for Taskwire) is only recognisable as a binary with it.
+      // Prefer the stored tracked app so launchCommand/packageName enrich the
+      // match; otherwise synthesise one from the request (no IPC shape change).
+      let app: TrackedApp | null = null
+      try {
+        const owner = input.repoOwner.toLowerCase()
+        const name = input.repoName.toLowerCase()
+        app =
+          (await repo.listApps()).find(
+            (entry) =>
+              entry.repoOwner.toLowerCase() === owner && entry.repoName.toLowerCase() === name
+          ) ?? null
+      } catch {
+        app = null
+      }
+      app ??= new TrackedApp({
+        repoOwner: input.repoOwner,
+        repoName: input.repoName,
+        displayName: input.repoName,
+        createdAt: new Date()
+      })
       return deps.github.getGithubReleaseAssets(input.repoOwner, input.repoName, {
         includePrerelease: input.includePrerelease === true,
         assetFilterPattern: input.assetFilterPattern,
         tagPrefix: input.tagPrefix,
-        architectures: input.architectures
+        architectures: input.architectures,
+        app
       })
     },
 

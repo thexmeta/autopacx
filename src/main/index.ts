@@ -103,7 +103,7 @@ void app.whenReady().then(async () => {
   // token so the plaintext is never persisted.
   const github = new GitHubService({
     debugLog,
-    identifyAssetType: (name) => installer.identifyAssetType(name),
+    identifyAssetType: (name, app) => installer.identifyAssetType(name, { app: app ?? null }),
     getSettings: async () => {
       const settings: Record<string, unknown> = { ...(await store.readSettings()) }
       const token = await tokenStore.getToken()
