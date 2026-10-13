@@ -2,11 +2,21 @@
 // Copyright (c) 2024 PlebOne
 
 import { APP_NAME, APP_VERSION } from '@core/index'
-import { matchesArchitecture, matchesGlobPattern } from '@core/glob-pattern'
 import type { GithubAssetOption } from '@core/github/asset-options'
 import { parseRepoSearch } from '@core/github/repo-search'
 import type { RepoSearchResult } from '@core/github/repo-search'
-import type { InstallType } from '@core/models/install-type'
+import {
+  filterAssets as filterReleaseAssets,
+  findLatestMatchingRelease as findLatestReleaseMatch,
+  installableAssets as collectInstallableAssets,
+  selectPackageInfo
+} from '@core/release-selection'
+import type {
+  AssetClassifier,
+  LatestReleaseOptions,
+  ReleaseFilterOptions,
+  ReleaseMatch
+} from '@core/release-selection'
 import type { Release, ReleaseAsset } from '@core/models/release'
 import type { TrackedApp } from '@core/models/tracked-app'
 import { parseReleases } from '@core/models/release'
@@ -56,63 +66,23 @@ export interface GitHubServiceOptions {
    * optional: without it, extension-less names with no platform signal stay
    * unrecognised, preserving the old behaviour.
    */
-  readonly identifyAssetType?: (filename: string, app?: TrackedApp | null) => InstallType | null
+  readonly identifyAssetType?: AssetClassifier
 }
 
-export interface GetLatestReleaseOptions {
-  readonly assetFilterPattern?: string | null
-  readonly tagPrefix?: string | null
-  readonly architectures?: readonly string[] | null
-  readonly includePrerelease?: boolean
-  /**
-   * App context for the per-asset arch leniency in {@link filterAssets}: a
-   * bare extension-less name matching the app's own executable is
-   * arch-agnostic and survives the architecture filter. Optional: when
-   * absent, the arch gate applies to every asset exactly as before.
-   */
-  readonly app?: TrackedApp | null
-}
+/**
+ * Release-selection filters for {@link GitHubService.getLatestRelease}. Reused
+ * verbatim from the provider-agnostic module.
+ */
+export type GetLatestReleaseOptions = LatestReleaseOptions
 
-export interface FilterAssetsOptions {
-  readonly assetFilterPattern?: string | null
-  readonly architectures?: readonly string[] | null
-  /**
-   * App context for the per-asset arch leniency (see
-   * {@link GetLatestReleaseOptions.app}). Optional, defaults to no leniency.
-   */
-  readonly app?: TrackedApp | null
-}
+/**
+ * Asset filters for {@link GitHubService.filterAssets}. Reused verbatim from
+ * the provider-agnostic module.
+ */
+export type FilterAssetsOptions = ReleaseFilterOptions
 
 /** Sort keys accepted by `GET /search/repositories`. */
 export type RepoSearchSort = 'stars' | 'forks' | 'help-wanted-issues' | 'updated'
-
-/**
- * One probe per architecture family `matchesArchitecture` distinguishes, used
- * by the glob-arch leniency in {@link GitHubService.filterAssets} to decide
- * whether a glob pattern denotes an architecture. Probing the canonical name
- * is enough: the alias map (amd64~x86_64~x64, arm64~aarch64, …) resolves every
- * spelling to its family.
- */
-const GLOB_ARCH_PROBES = ['amd64', 'arm64', 'arm', 'i386'] as const
-
-/**
- * Substring aliases that spell each probed architecture, folded into the
- * pattern's denoted token by {@link GitHubService.normalizeArchTokens}. A glob
- * that names the canonical family (e.g. `*amd64*`) must also keep aliased
- * spellings (`x86_64`, `x64`); the literal-token rescue from the previous
- * version only matched raw arch-token *presence*, which wrongly rescued
- * unrelated same-arch files (`.minisig`, `.sha256`, `linux_musl_amd64`).
- *
- * `x86` is deliberately only an alias of `i386`, never of `amd64`: the amd64
- * branch folds `x86_64`/`x64` first, so a surviving bare `x86` can only name a
- * genuine i386 asset and is never mistaken for the `x86` inside `x86_64`.
- */
-const GLOB_ARCH_ALIASES: Record<string, readonly string[]> = {
-  amd64: ['x86_64', 'x64', '64-bit'],
-  arm64: ['aarch64', 'armv8'],
-  arm: ['armhf', 'armv7', 'arm-'],
-  i386: ['x86', '32-bit']
-}
 
 export interface SearchRepositoriesOptions {
   readonly sort?: RepoSearchSort | null
@@ -214,10 +184,7 @@ export class GitHubService {
   private readonly timeoutMs: number
   private readonly getSettings: () => Promise<Record<string, unknown>>
   private readonly debugLog: DebugLogSink
-  private readonly identifyAssetType: (
-    filename: string,
-    app?: TrackedApp | null
-  ) => InstallType | null
+  private readonly identifyAssetType: AssetClassifier
 
   constructor(options: GitHubServiceOptions = {}) {
     this.http = options.httpClient ?? createNodeHttpClient()
@@ -355,42 +322,17 @@ export class GitHubService {
   /**
    * The newest release surviving the release filters that has at least one
    * asset surviving the asset filters, together with the release's *pre-filter*
-   * asset count (which the narrowed copy loses).
+   * asset count (which the narrowed copy loses). The selection itself is
+   * provider-agnostic ({@link findLatestReleaseMatch}); this method only
+   * supplies the GitHub-fetched releases and the classifier.
    */
   private async findLatestMatchingRelease(
     owner: string,
     repo: string,
     options: GetLatestReleaseOptions
-  ): Promise<{ release: Release; totalAssets: number } | null> {
-    const { assetFilterPattern, tagPrefix, architectures, includePrerelease = false, app } =
-      options
-
+  ): Promise<ReleaseMatch | null> {
     const releases = await this.getReleases(owner, repo)
-
-    const filteredReleases = releases.filter((release) => {
-      if (!includePrerelease && release.prerelease) return false
-      if (tagPrefix != null && tagPrefix.trim().length > 0) {
-        const searchPrefix = tagPrefix.trim().toLowerCase()
-        if (!release.tagName.toLowerCase().startsWith(searchPrefix)) return false
-      }
-      return true
-    })
-
-    for (const release of filteredReleases) {
-      const filteredAssets = this.filterAssets(release, {
-        assetFilterPattern,
-        architectures,
-        app: app ?? null
-      })
-      if (filteredAssets.length > 0) {
-        return {
-          release: release.copyWith({ assets: filteredAssets }),
-          totalAssets: release.assets.length
-        }
-      }
-    }
-
-    return null
+    return findLatestReleaseMatch(releases, options, this.identifyAssetType)
   }
 
   /**
@@ -407,38 +349,10 @@ export class GitHubService {
     repo: string,
     options: GetLatestReleaseOptions = {}
   ): Promise<ReleasePackageInfo | null> {
-    const { architectures } = options
-
     const release = await this.getLatestRelease(owner, repo, options)
     if (release === null) return null
 
-    // Find the best matching asset.
-    let bestAsset: ReleaseAsset | null = null
-    for (const asset of release.assets) {
-      if (architectures != null && architectures.length > 0) {
-        for (const arch of architectures) {
-          if (matchesArchitecture(asset.name, arch)) {
-            bestAsset = asset
-            break
-          }
-        }
-      } else {
-        bestAsset = asset
-        break
-      }
-      if (bestAsset !== null) break
-    }
-
-    if (bestAsset === null && release.assets.length > 0) {
-      bestAsset = release.assets[0]
-    }
-
-    return {
-      release,
-      packageName: bestAsset?.name ?? null,
-      downloadUrl: bestAsset?.browserDownloadUrl ?? null,
-      releaseDate: release.publishedAt?.toISOString() ?? null
-    }
+    return { release, ...selectPackageInfo(release, options.architectures) }
   }
 
   /**
@@ -513,135 +427,25 @@ export class GitHubService {
     }
   }
 
-  /** The release's assets whose format the installer recognises, as wire options. */
+  /**
+   * The release's assets whose format the classifier recognises, as wire
+   * options. The classifier is bound to the requesting app so a bare
+   * extension-less name matching the app's own executable is recognised.
+   */
   private installableAssets(release: Release, app?: TrackedApp | null): GithubAssetOption[] {
-    const assets: GithubAssetOption[] = []
-    for (const asset of release.assets) {
-      const installType = this.identifyAssetType(asset.name, app ?? null)
-      if (installType === null) continue
-      assets.push({
-        name: asset.name,
-        size: asset.size,
-        downloadUrl: asset.browserDownloadUrl,
-        installType
-      })
-    }
-    return assets
+    return collectInstallableAssets(release, (name) => this.identifyAssetType(name, app ?? null))
   }
 
   /**
    * Applies the asset glob pattern and architecture filters to a release's
    * assets. An empty/absent filter matches everything.
    *
-   * Architecture leniency is per-asset, not per-release: an asset the
-   * classifier recognises only through the app context (a bare
-   * extension-less name matching the app's own executable, e.g. `taskwire`)
-   * carries no architecture token, so the token-substring gate could never
-   * match it — such a name is arch-agnostic and survives. A per-release gate
-   * ("lenient when no arch token appears anywhere in the release") would
-   * self-defeat on releases like Taskwire v2.0.1, where the coexisting
-   * `Taskwire-x86_64.AppImage` carries an `x86_64` token. Typed assets keep
-   * the strict gate: anything the classifier recognises on its own stays
-   * subject to token matching.
-   *
-   * The same leniency extends to the glob stage for the dialog default
-   * `*<arch>*` combo (see {@link matchesGlobArchLeniency}): a literal glob
-   * can never match a token-less bare binary, nor an aliased token
-   * (`*amd64*` against `x86_64`), so those survivors are resolved through
-   * the alias-aware arch map instead. Any other glob mismatch still drops
-   * the asset, and the arch gate below stays authoritative for every
-   * non-app-matched asset.
+   * The filtering itself — including the glob-arch leniency and the
+   * app-matched-binary rescue — lives in the provider-agnostic
+   * {@link filterReleaseAssets}; this adapter only supplies its classifier.
    */
   filterAssets(release: Release, options: FilterAssetsOptions = {}): ReleaseAsset[] {
-    const { assetFilterPattern, architectures, app } = options
-
-    return release.assets.filter((asset) => {
-      const name = asset.name
-
-      if (assetFilterPattern != null && assetFilterPattern.length > 0) {
-        if (!matchesGlobPattern(name, assetFilterPattern)) {
-          if (!this.matchesGlobArchLeniency(name, assetFilterPattern, app ?? null)) {
-            return false
-          }
-        }
-      }
-
-      if (architectures != null && architectures.length > 0) {
-        if (!architectures.some((arch) => matchesArchitecture(name, arch))) {
-          if (!this.isAppMatchedBinary(name, app ?? null)) return false
-        }
-      }
-
-      return true
-    })
-  }
-
-  /**
-   * True when `filename` survives `pattern` even though the literal glob
-   * mismatches. Only a glob denoting an architecture (alias-aware, e.g.
-   * `*amd64*` denoting amd64~x86_64) qualifies: such a glob keeps assets
-   * matching that arch, plus app-matched binaries, which are arch-agnostic
-   * bare executables. A non-arch glob (`*.deb`, `*linux*`, …) denotes
-   * nothing, so its mismatches stay final and unrelated files stay filtered.
-   */
-  private matchesGlobArchLeniency(
-    filename: string,
-    pattern: string,
-    app: TrackedApp | null
-  ): boolean {
-    const denoted = GLOB_ARCH_PROBES.filter((arch) => matchesArchitecture(pattern, arch))
-    if (denoted.length === 0) return false
-    if (matchesGlobPattern(this.normalizeArchTokens(filename, denoted), pattern)) return true
-    return this.isAppMatchedBinary(filename, app)
-  }
-
-  /**
-   * Re-spells [filename] so that same-architecture alias tokens resolve to the
-   * glob's denoted arch before the literal glob is re-tested in
-   * {@link matchesGlobArchLeniency}.
-   *
-   * Only tokens naming the SAME architecture as the pattern are rewritten: the
-   * denoted family is folded first (e.g. `x86_64` -> `amd64` for an `*amd64*`
-   * glob), then any other family the filename also matches is folded in, gated
-   * on `matchesArchitecture(filename, denoted[0])` so `matchesArchitecture`'s
-   * asymmetry can never turn a foreign-arch file into a survivor. This is what
-   * keeps `*amd64*` matching `Taskwire-x86_64.AppImage`/`prock.x86_64` while
-   * dropping `*.minisig`, `*.sha256` and `linux_musl_amd64` companions.
-   */
-  private normalizeArchTokens(filename: string, denoted: readonly string[]): string {
-    let out = filename
-
-    // Fold the denoted family's own aliases first so an `x86_64` token becomes
-    // `amd64` before the sibling-family pass could misread its inner `x86`.
-    for (const alias of GLOB_ARCH_ALIASES[denoted[0]] ?? []) {
-      out = out.split(alias).join(denoted[0])
-    }
-
-    for (const probe of GLOB_ARCH_PROBES) {
-      if (probe === denoted[0]) continue
-      if (matchesArchitecture(filename, denoted[0]) && matchesArchitecture(filename, probe)) {
-        for (const alias of GLOB_ARCH_ALIASES[probe] ?? []) {
-          out = out.split(alias).join(denoted[0])
-        }
-      }
-    }
-
-    return out
-  }
-
-  /**
-   * True when `filename` is installable only because `app` identifies it as
-   * its own executable. The classifier resolves bare extension-less
-   * app-executable names to binary with app context and to null without it,
-   * while every other verdict (typed suffixes, platform-token names,
-   * denylist, dotted-unknown) is app-independent — so the with/without
-   * differential identifies exactly the arch-agnostic bare-binary case
-   * without duplicating classifier rules here.
-   */
-  private isAppMatchedBinary(filename: string, app: TrackedApp | null): boolean {
-    if (app == null) return false
-    if (this.identifyAssetType(filename, app) === null) return false
-    return this.identifyAssetType(filename, null) === null
+    return filterReleaseAssets(release, options, this.identifyAssetType)
   }
 
   /** Builds the request headers, adding the bearer token when configured. */

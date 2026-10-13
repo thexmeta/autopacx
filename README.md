@@ -92,6 +92,49 @@ is available, saving a token fails with a clear error instead of writing it in
 plaintext. A legacy plaintext `github_token` is encrypted automatically on
 startup.
 
+## SourceForge
+
+AutoPacX can track a project hosted on SourceForge as well as on GitHub. Paste
+`https://sourceforge.net/projects/<project>` (or any deeper URL beneath it) into
+the Repository field of the add/edit dialog; the provider is detected from the
+URL host, so there is no separate provider selector. A bare SourceForge project
+slug is **not** accepted — a single slug cannot be told apart from a GitHub
+`owner/repo` reference — so only a full SourceForge URL is. GitHub remains the
+default: a bare `owner/repo` or a `github.com` URL still tracks a GitHub
+repository.
+
+Discovery reads the project's **path-scoped Files RSS feed**,
+`https://sourceforge.net/projects/<project>/rss?path=/release/`, on demand
+(there is no polling). Scoping the feed to `/release/` is what makes its items
+the project's actual release artifacts; the version tag is the `/release/<ver>/`
+path segment. Items are mapped onto the same release/asset model the GitHub path
+uses and run through the identical glob and architecture filtering, so an app's
+asset filter and architecture list behave the same for both providers.
+
+Supported artifact formats are the ones the installer already classifies
+(`identifyAssetType` in `src/main/services/installer-service.ts`): `.deb`,
+`.rpm`, `.AppImage`, `.flatpak`, `.snap`, the binary archives `.tar.gz`/`.tgz`,
+`.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.tar.zst` and `.zip`, and raw ELF
+binaries (a platform-token filename, or the app's own executable). Formats
+outside that set — `.7z`, `.tar.lz`, `.run` self-extracting installers and the
+like — are not supported.
+
+First-cut limitations:
+
+- **No SourceForge search UI.** The Files RSS feed has no search endpoint, so
+  project search remains GitHub-only.
+- **`best_release.json` is not used.** It reports the wrong "best file" for some
+  projects (a translation zip for cudatext), so discovery relies on the Files RSS
+  feed instead.
+- **Download URLs are short-lived.** The URL a feed item carries is the stable
+  SourceForge download page; SourceForge redirects it through a tokenized
+  `downloads.sourceforge.net` link whose `ts`/`st` tokens expire. AutoPacX never
+  persists that URL and re-resolves a fresh one from the RSS feed at install
+  time.
+- **No publisher checksum verification.** The feed exposes an md5 per item, but
+  it is not checked; the installer only re-hashes the downloaded file internally
+  to detect changes between download and install.
+
 ## Restricted networks
 
 `pnpm install` downloads the Electron runtime from GitHub Releases. On networks

@@ -19,6 +19,8 @@ import { suggestInstallTargets } from './services/install-location'
 import { InstallerService } from './services/installer-service'
 import { PacstallRegistry } from './services/pacstall-registry'
 import { PacstallService } from './services/pacstall-service'
+import { GitHubReleaseSource, ReleaseSourceRegistry } from './services/release-source'
+import { SourceForgeReleaseSource } from './services/sourceforge-release-source'
 import { createWebPreferences } from './window-config'
 
 /** Returns a non-empty string setting, or `undefined` for anything else. */
@@ -112,6 +114,18 @@ void app.whenReady().then(async () => {
     }
   })
 
+  // The release-source registry maps a tracked app's `provider` to its adapter:
+  // GitHubService behind the GitHub adapter, and the SourceForge RSS adapter.
+  // Both share the installer's asset classifier, so the app context flows into
+  // the same classification the install gate uses. Nothing here polls: the
+  // SourceForge feed is fetched on demand at install/check time.
+  const sources = new ReleaseSourceRegistry([
+    new GitHubReleaseSource(github),
+    new SourceForgeReleaseSource({
+      identifyAssetType: (name, app) => installer.identifyAssetType(name, { app: app ?? null })
+    })
+  ])
+
   // The pacstall registry caches its index/srclist under the app-data dir and
   // reads the TTL setting; the service runs every privileged lifecycle verb
   // through the same root-owned helper as the deb/binary paths.
@@ -137,6 +151,7 @@ void app.whenReady().then(async () => {
   const deps: IpcRegistrationDeps = {
     store,
     github,
+    sources,
     installer,
     database: new DatabaseService({ debugLog }),
     external: new ExternalAppChecker({ debugLog }),

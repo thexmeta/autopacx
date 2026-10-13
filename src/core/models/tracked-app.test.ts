@@ -166,6 +166,131 @@ describe('wire round-trip', () => {
   })
 })
 
+describe('assetName persistence', () => {
+  const app = (assetName?: string | null): TrackedApp =>
+    new TrackedApp({
+      repoOwner: 'owner',
+      repoName: 'repo',
+      displayName: 'App',
+      assetName,
+      createdAt: new Date('2026-01-01T00:00:00.000Z')
+    })
+
+  it('toMap includes asset_name with the constructed value or null', () => {
+    expect(app('pkg_1.2.3_amd64.deb').toMap()['asset_name']).toBe('pkg_1.2.3_amd64.deb')
+    expect(app().toMap()['asset_name']).toBeNull()
+    expect(app(null).toMap()['asset_name']).toBeNull()
+  })
+
+  it('fromMap restores assetName from asset_name', () => {
+    const map = app('pkg_1.2.3_amd64.deb').toMap()
+    expect(TrackedApp.fromMap(map).assetName).toBe('pkg_1.2.3_amd64.deb')
+  })
+
+  it('fromMap yields null when asset_name is absent', () => {
+    const map = app('pkg_1.2.3_amd64.deb').toMap()
+    delete map['asset_name']
+    expect(TrackedApp.fromMap(map).assetName).toBeNull()
+  })
+
+  it('copyWith({assetName: null}) clears the pin', () => {
+    expect(app('pkg_1.2.3_amd64.deb').copyWith({ assetName: null }).assetName).toBeNull()
+  })
+
+  it('copyWith omitting assetName leaves it unchanged', () => {
+    const pinned = app('pkg_1.2.3_amd64.deb')
+    expect(pinned.copyWith({ displayName: 'Renamed' }).assetName).toBe('pkg_1.2.3_amd64.deb')
+    expect(app(null).copyWith({ displayName: 'Renamed' }).assetName).toBeNull()
+  })
+})
+
+describe('targetPath persistence', () => {
+  const app = (targetPath?: string | null): TrackedApp =>
+    new TrackedApp({
+      repoOwner: 'owner',
+      repoName: 'repo',
+      displayName: 'App',
+      targetPath,
+      createdAt: new Date('2026-01-01T00:00:00.000Z')
+    })
+
+  it('toMap includes target_path with the constructed value or null', () => {
+    expect(app('/opt/app/bin').toMap()['target_path']).toBe('/opt/app/bin')
+    expect(app().toMap()['target_path']).toBeNull()
+    expect(app(null).toMap()['target_path']).toBeNull()
+  })
+
+  it('fromMap restores targetPath from target_path', () => {
+    const map = app('/opt/app/bin').toMap()
+    expect(TrackedApp.fromMap(map).targetPath).toBe('/opt/app/bin')
+  })
+
+  it('fromMap yields null when target_path is absent', () => {
+    const map = app('/opt/app/bin').toMap()
+    delete map['target_path']
+    expect(TrackedApp.fromMap(map).targetPath).toBeNull()
+  })
+
+  it('copyWith({targetPath: null}) clears the stored target', () => {
+    expect(app('/opt/app/bin').copyWith({ targetPath: null }).targetPath).toBeNull()
+  })
+
+  it('copyWith omitting targetPath leaves it unchanged', () => {
+    const stored = app('/opt/app/bin')
+    expect(stored.copyWith({ displayName: 'Renamed' }).targetPath).toBe('/opt/app/bin')
+    expect(app(null).copyWith({ displayName: 'Renamed' }).targetPath).toBeNull()
+  })
+})
+
+describe('provider discriminator', () => {
+  const app = (init: Partial<ConstructorParameters<typeof TrackedApp>[0]> = {}): TrackedApp =>
+    new TrackedApp({
+      repoOwner: 'owner',
+      repoName: 'repo',
+      displayName: 'App',
+      createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      ...init
+    })
+
+  it('defaults to github when the provider is omitted', () => {
+    expect(app().provider).toBe('github')
+  })
+
+  it('toMap emits the provider', () => {
+    expect(app().toMap()['provider']).toBe('github')
+    expect(app({ provider: 'sourceforge' }).toMap()['provider']).toBe('sourceforge')
+  })
+
+  it('fromMap restores the provider', () => {
+    expect(TrackedApp.fromMap(app({ provider: 'sourceforge' }).toMap()).provider).toBe('sourceforge')
+  })
+
+  it('fromMap defaults a missing provider to github (legacy rows)', () => {
+    const map = app().toMap()
+    delete map['provider']
+    expect(TrackedApp.fromMap(map).provider).toBe('github')
+  })
+
+  it('fromMap defaults an invalid provider to github', () => {
+    expect(TrackedApp.fromMap({ ...app().toMap(), provider: 'gitlab' }).provider).toBe('github')
+  })
+
+  it('copyWith threads the provider', () => {
+    expect(app().copyWith({ provider: 'sourceforge' }).provider).toBe('sourceforge')
+    expect(app({ provider: 'sourceforge' }).copyWith({ displayName: 'Renamed' }).provider).toBe(
+      'sourceforge'
+    )
+  })
+
+  it('repoUrl is provider-correct', () => {
+    expect(app().repoUrl).toBe('https://github.com/owner/repo')
+    // A SourceForge project has no owner; only the slug is used.
+    expect(app({ provider: 'sourceforge', repoOwner: '', repoName: 'cudatext' }).repoUrl).toBe(
+      'https://sourceforge.net/projects/cudatext/'
+    )
+  })
+})
+
 describe('normalizeVersion', () => {
   it('drops an npm specifier prefix so a dist-tag compares as its bare version', () => {
     expect(normalizeVersion('@biomejs/biome@2.5.14')).toBe('2.5.14')

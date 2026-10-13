@@ -7,14 +7,17 @@ import type { ExternalLinkLike } from './ports'
 /**
  * Hosts this app is willing to hand to the user's browser.
  *
- * The renderer only ever needs to open GitHub repository/release/asset URLs;
- * an allowlist keeps a compromised renderer from turning `openExternal` into a
- * generic URL opener (e.g. `file://`, `mailto:`, an attacker-controlled host).
+ * The renderer only ever needs to open GitHub repository/release/asset URLs and
+ * SourceForge project URLs; an allowlist keeps a compromised renderer from
+ * turning `openExternal` into a generic URL opener (e.g. `file://`, `mailto:`,
+ * an attacker-controlled host).
  */
 const ALLOWED_HOSTS: ReadonlySet<string> = new Set([
   'github.com',
   'raw.githubusercontent.com',
-  'objects.githubusercontent.com'
+  'objects.githubusercontent.com',
+  'sourceforge.net',
+  'www.sourceforge.net'
 ])
 
 /**

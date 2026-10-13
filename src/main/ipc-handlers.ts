@@ -25,6 +25,11 @@ import { TrackedDebPackage } from '@core/models/tracked-deb-package'
 import { TrackedPacstallPackage } from '@core/models/tracked-pacstall-package'
 import { AppService } from './services/app-service'
 import { DebService } from './services/deb-service'
+import {
+  DEFAULT_RELEASE_PROVIDER,
+  projectReferenceFor,
+  type ReleaseSourceRegistry
+} from './services/release-source'
 import { TrackedRepository } from './services/tracked-repository'
 import {
   DEFAULT_INDEX_TTL_HOURS,
@@ -87,6 +92,12 @@ export type {
 export interface IpcDependencies {
   readonly store: StoreLike
   readonly github: GitHubLike
+  /**
+   * Maps a tracked app's `provider` to its release source (GitHub today,
+   * SourceForge next), so the install/check and asset-picker paths stay
+   * provider-neutral.
+   */
+  readonly sources: ReleaseSourceRegistry
   readonly installer: InstallerLike
   readonly database: DatabaseLike
   readonly external: ExternalCheckerLike
@@ -166,7 +177,7 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
 
   const repo = new TrackedRepository(store)
   const appService = new AppService({
-    github: deps.github,
+    sources: deps.sources,
     installer: deps.installer,
     external: deps.external,
     repo
@@ -349,9 +360,7 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
     checkDebUpdate: async (args) => {
       const [map] = DebArgSchema.parse(args)
       const pkg = TrackedDebPackage.fromMap(map)
-      return withProgress('checkDebUpdate', pkg.effectiveDisplayName, () =>
-        debService.check(pkg)
-      )
+      return withProgress('checkDebUpdate', pkg.effectiveDisplayName, () => debService.check(pkg))
     },
 
     checkAllUpdates: async (args): Promise<BatchUpdateResult> => {
@@ -489,25 +498,48 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
       // `taskwire` for Taskwire) is only recognisable as a binary with it.
       // Prefer the stored tracked app so launchCommand/packageName enrich the
       // match; otherwise synthesise one from the request (no IPC shape change).
-      let app: TrackedApp | null = null
+      let app: TrackedApp | null
       try {
         const owner = input.repoOwner.toLowerCase()
         const name = input.repoName.toLowerCase()
+        const apps = await repo.listApps()
         app =
-          (await repo.listApps()).find(
+          // When the caller names a provider, match on it plus the slug; a
+          // GitHub repo must also match the owner, so same-named repos from
+          // different owners (alice/tool vs bob/tool) never cross-bind. A
+          // SourceForge project has no owner, so its slug alone identifies it.
+          apps.find((entry) => {
+            if (input.provider == null || entry.provider !== input.provider) return false
+            if (entry.repoName.toLowerCase() !== name) return false
+            if (input.provider === 'github' && entry.repoOwner.toLowerCase() !== owner) return false
+            return true
+          }) ??
+          // Otherwise keep the legacy GitHub owner/name identity…
+          apps.find(
             (entry) =>
-              entry.repoOwner.toLowerCase() === owner && entry.repoName.toLowerCase() === name
-          ) ?? null
+              entry.provider === DEFAULT_RELEASE_PROVIDER &&
+              entry.repoOwner.toLowerCase() === owner &&
+              entry.repoName.toLowerCase() === name
+          ) ??
+          // …and fall back to a SourceForge slug (it has no owner).
+          apps.find(
+            (entry) => entry.provider === 'sourceforge' && entry.repoName.toLowerCase() === name
+          ) ??
+          null
       } catch {
         app = null
       }
+      // The source is resolved from the request's provider, or the tracked
+      // app's when the request omits it, defaulting to GitHub.
+      const provider = input.provider ?? app?.provider ?? DEFAULT_RELEASE_PROVIDER
       app ??= new TrackedApp({
+        provider,
         repoOwner: input.repoOwner,
         repoName: input.repoName,
         displayName: input.repoName,
         createdAt: new Date()
       })
-      return deps.github.getGithubReleaseAssets(input.repoOwner, input.repoName, {
+      return deps.sources.resolve(provider).listAssets(projectReferenceFor(app), {
         includePrerelease: input.includePrerelease === true,
         assetFilterPattern: input.assetFilterPattern,
         tagPrefix: input.tagPrefix,

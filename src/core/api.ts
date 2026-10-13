@@ -12,6 +12,7 @@
 
 import type { GithubAssetOption } from './github/asset-options'
 import type { GitHubRepoSummary, RepoSearchResult } from './github/repo-search'
+import type { ReleaseProvider } from './github/repo-reference'
 import type { TrackedApp } from './models/tracked-app'
 import type { TrackedDebPackage } from './models/tracked-deb-package'
 import type { TrackedPacstallPackage } from './models/tracked-pacstall-package'
@@ -198,6 +199,8 @@ export interface GithubReleaseAssetsWire {
 
 /** Input for {@link AutopacxApi.getGithubReleaseAssets}. */
 export interface GetGithubReleaseAssetsInput {
+  /** The release provider to query; defaults to `github`. */
+  readonly provider?: ReleaseProvider | null
   readonly repoOwner: string
   readonly repoName: string
   readonly includePrerelease?: boolean
@@ -296,6 +299,8 @@ export interface InstallTargetsResultWire {
 
 /** Input for {@link AutopacxApi.addApp}, mirroring `DatabaseService.addApp`. */
 export interface AddAppInput {
+  /** The release provider to track against; defaults to `github`. */
+  readonly provider?: ReleaseProvider | null
   readonly repoOwner: string
   readonly repoName: string
   readonly displayName: string

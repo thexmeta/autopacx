@@ -3,6 +3,7 @@
 
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import type { JSX } from 'react'
+import type { ReleaseProvider } from '@core/index'
 import { useDebouncedValue } from '@renderer/src/hooks/use-github-search'
 import { formatDate } from '@renderer/src/lib/format-date'
 import { Button, Spinner } from './ui'
@@ -13,6 +14,8 @@ export const FILTER_PREVIEW_DEBOUNCE_MS = 400
 export type FilterPreviewProps = {
   repoOwner: string
   repoName: string
+  /** The release provider to query; defaults to `github`. */
+  provider?: ReleaseProvider
   includePrerelease?: boolean
   assetFilterPattern?: string
   tagPrefix?: string
@@ -31,6 +34,7 @@ export type FilterPreviewProps = {
 export function FilterPreview({
   repoOwner,
   repoName,
+  provider = 'github',
   includePrerelease,
   assetFilterPattern,
   tagPrefix,
@@ -39,11 +43,13 @@ export function FilterPreview({
   const pattern = useDebouncedValue(assetFilterPattern ?? '', FILTER_PREVIEW_DEBOUNCE_MS)
   const tag = useDebouncedValue(tagPrefix ?? '', FILTER_PREVIEW_DEBOUNCE_MS)
   const arch = useDebouncedValue((architectures ?? []).join(','), FILTER_PREVIEW_DEBOUNCE_MS)
-  const enabled = repoOwner.length > 0 && repoName.length > 0
+  // A SourceForge project has no owner, so only its slug is required there.
+  const enabled = repoName.length > 0 && (provider === 'sourceforge' || repoOwner.length > 0)
 
   const query = useQuery({
     queryKey: [
       'releasePreview',
+      provider,
       repoOwner,
       repoName,
       includePrerelease === true,
@@ -55,6 +61,7 @@ export function FilterPreview({
       window.autopacx.getGithubReleaseAssets({
         repoOwner,
         repoName,
+        ...(provider !== 'github' ? { provider } : {}),
         ...(includePrerelease != null ? { includePrerelease } : {}),
         ...(pattern.length > 0 ? { assetFilterPattern: pattern } : {}),
         ...(tag.length > 0 ? { tagPrefix: tag } : {}),

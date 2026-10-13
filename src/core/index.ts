@@ -109,10 +109,31 @@ export type { GitHubRepoLicense, GitHubRepoSummary, RepoSearchResult } from './g
 
 // --- GitHub repository references ------------------------------------------
 
-export { parseRepoReference, formatRepoReference } from './github/repo-reference'
-export type { RepoReference } from './github/repo-reference'
+export {
+  parseRepoReference,
+  parseRepositoryReference,
+  formatRepoReference,
+  formatRepositoryReference
+} from './github/repo-reference'
+export type { RepoReference, ReleaseProvider, RepositoryReference } from './github/repo-reference'
 
 // --- GitHub release-asset selection ----------------------------------------
 
 export { groupAssetsByInstallType, choosePreferredAsset } from './github/asset-options'
 export type { GithubAssetGroup, GithubAssetOption } from './github/asset-options'
+
+// --- Provider-agnostic release selection -----------------------------------
+
+export {
+  filterAssets,
+  findLatestMatchingRelease,
+  selectPackageInfo,
+  installableAssets
+} from './release-selection'
+export type {
+  AssetClassifier,
+  ReleaseFilterOptions,
+  LatestReleaseOptions,
+  ReleaseMatch,
+  ReleasePackageSelection
+} from './release-selection'

@@ -11,6 +11,11 @@ describe('isAllowedExternalUrl', () => {
     expect(isAllowedExternalUrl('https://objects.githubusercontent.com/asset')).toBe(true)
   })
 
+  it('accepts the allowlisted SourceForge hosts', () => {
+    expect(isAllowedExternalUrl('https://sourceforge.net/projects/cudatext/')).toBe(true)
+    expect(isAllowedExternalUrl('https://www.sourceforge.net/projects/cudatext/')).toBe(true)
+  })
+
   it('is case-insensitive about the scheme and host', () => {
     expect(isAllowedExternalUrl('HTTPS://GitHub.com/owner/repo')).toBe(true)
   })
@@ -28,6 +33,12 @@ describe('isAllowedExternalUrl', () => {
   it('rejects hosts that merely contain an allowlisted host', () => {
     expect(isAllowedExternalUrl('https://github.com.evil.example/x')).toBe(false)
     expect(isAllowedExternalUrl('https://evil.example/github.com')).toBe(false)
+    expect(isAllowedExternalUrl('https://sourceforge.net.evil.example/x')).toBe(false)
+    expect(isAllowedExternalUrl('https://evil.example/sourceforge.net')).toBe(false)
+  })
+
+  it('rejects a plaintext http SourceForge URL', () => {
+    expect(isAllowedExternalUrl('http://sourceforge.net/projects/cudatext/')).toBe(false)
   })
 
   it('rejects a malformed URL', () => {

@@ -26,6 +26,10 @@ import {
   type StoreLike,
   type TokenLike
 } from './ipc-handlers'
+import type { HttpClient, HttpResponse } from './services/http'
+import { GitHubReleaseSource, ReleaseSourceRegistry } from './services/release-source'
+import type { ReleaseSource } from './services/release-source'
+import { SourceForgeReleaseSource } from './services/sourceforge-release-source'
 
 // The main-process clipboard is the only Electron surface `createHandlers`
 // touches. Stub it so this suite stays Node-only and can drive the value.
@@ -88,6 +92,40 @@ interface HarnessInit {
   debPackages?: TrackedDebPackage[]
   pacstallPackages?: TrackedPacstallPackage[]
   settings?: Settings
+  /** An optional SourceForge adapter to register alongside GitHub. */
+  sourceforge?: ReleaseSource
+}
+
+/** A one-asset SourceForge Files RSS feed for `cudatext`. */
+function sfFeed(): string {
+  const url =
+    'https://sourceforge.net/projects/cudatext/files/release/1.237.1.1/cudatext-linux-qt6-amd64-1.237.1.1.tar.xz/download'
+  return `<?xml version="1.0"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <item>
+      <title>/release/1.237.1.1/cudatext-linux-qt6-amd64-1.237.1.1.tar.xz</title>
+      <link>${url}</link>
+      <pubDate>Mon, 05 Oct 2026 16:50:14 UT</pubDate>
+      <media:content url="${url}" filesize="4608872" type="application/x-xz"/>
+    </item>
+  </channel>
+</rss>`
+}
+
+/** The real SourceForge adapter over a stub transport, plus its request mock. */
+function sfAdapter(): { source: SourceForgeReleaseSource; request: HttpClient['request'] } {
+  const request = vi.fn(async (): Promise<HttpResponse> => ({
+    status: 200,
+    headers: {},
+    body: sfFeed(),
+    url: 'https://sourceforge.net/projects/cudatext/rss?path=/release/'
+  }))
+  const source = new SourceForgeReleaseSource({
+    httpClient: { request },
+    identifyAssetType: (name) => (name.endsWith('.tar.xz') ? InstallType.binary : null)
+  })
+  return { source, request }
 }
 
 function makeHarness(init: HarnessInit = {}) {
@@ -182,9 +220,15 @@ function makeHarness(init: HarnessInit = {}) {
   const emit = vi.fn()
   const installLocation: InstallLocationLike = { suggestTargets: vi.fn(async () => []) }
 
+  const sources = new ReleaseSourceRegistry([
+    new GitHubReleaseSource(github),
+    ...(init.sourceforge != null ? [init.sourceforge] : [])
+  ])
+
   const deps: IpcDependencies = {
     store,
     github,
+    sources,
     installer,
     database,
     external,
@@ -203,6 +247,7 @@ function makeHarness(init: HarnessInit = {}) {
     handlers: createHandlers(deps),
     store,
     github,
+    sources,
     installer,
     database,
     external,
@@ -799,6 +844,27 @@ describe('app CRUD', () => {
     expect(h.getApps().find((app) => app.repoName === 'plain')?.installType).toBeNull()
   })
 
+  it('round-trips a sourceforge provider through addApp and getApps', async () => {
+    const h = makeHarness()
+
+    await h.handlers.addApp([
+      { provider: 'sourceforge', repoOwner: '', repoName: 'cudatext', displayName: 'CudaText' }
+    ])
+
+    expect(h.getApps().find((app) => app.repoName === 'cudatext')?.provider).toBe('sourceforge')
+
+    const wire = (await h.handlers.getApps([])) as Array<Record<string, unknown>>
+    expect(wire[0]?.['provider']).toBe('sourceforge')
+  })
+
+  it('addApp rejects a blank owner for a github app', async () => {
+    const h = makeHarness()
+    await expect(
+      h.handlers.addApp([{ repoOwner: '', repoName: 'repo', displayName: 'NoOwner' }])
+    ).rejects.toThrow()
+    expect(h.getApps()).toHaveLength(0)
+  })
+
   it('updateApp replaces the matching record', async () => {
     const h = makeHarness({ apps: [trackedApp()] })
     const updated = trackedApp({ displayName: 'Renamed' })
@@ -1138,8 +1204,7 @@ describe('getGithubReleaseAssets', () => {
       expect.objectContaining({ includePrerelease: true })
     )
     const passed = vi.mocked(h.github.getGithubReleaseAssets).mock.calls[0]?.[2] as
-      | { app?: unknown }
-      | undefined
+      { app?: unknown } | undefined
     expect(passed?.app).toMatchObject({ repoOwner: 'o', repoName: 'r' })
     expect(returned).toBe(result)
   })
@@ -1159,6 +1224,60 @@ describe('getGithubReleaseAssets', () => {
       'r',
       expect.objectContaining({ includePrerelease: false })
     )
+  })
+
+  it('binds the owner-matching tracked app, not a same-named repo from another owner', async () => {
+    // bob/tool is listed first; a request for alice/tool must not bind it.
+    const bob = trackedApp({ id: 1, repoOwner: 'bob', repoName: 'tool', displayName: 'Bob Tool' })
+    const alice = trackedApp({ id: 2, repoOwner: 'alice', repoName: 'tool', displayName: 'Alice Tool' })
+    const h = makeHarness({ apps: [bob, alice] })
+    vi.mocked(h.github.getGithubReleaseAssets).mockResolvedValue({
+      tagName: null,
+      assets: [],
+      publishedAt: null
+    })
+
+    await h.handlers.getGithubReleaseAssets([
+      { provider: 'github', repoOwner: 'alice', repoName: 'tool' }
+    ])
+
+    const passed = vi.mocked(h.github.getGithubReleaseAssets).mock.calls[0]?.[2] as
+      { app?: { repoOwner?: string } } | undefined
+    expect(passed?.app?.repoOwner).toBe('alice')
+  })
+
+  it('resolves a sourceforge provider through the SourceForge adapter', async () => {
+    const sf = sfAdapter()
+    const h = makeHarness({ sourceforge: sf.source })
+
+    const returned = (await h.handlers.getGithubReleaseAssets([
+      { provider: 'sourceforge', repoOwner: '', repoName: 'cudatext' }
+    ])) as { tagName: string | null; assets: Array<Record<string, unknown>> }
+
+    expect(h.github.getGithubReleaseAssets).not.toHaveBeenCalled()
+    expect(sf.request).toHaveBeenCalledTimes(1)
+    expect(returned.tagName).toBe('1.237.1.1')
+    expect(returned.assets.map((asset) => asset['name'])).toEqual([
+      'cudatext-linux-qt6-amd64-1.237.1.1.tar.xz'
+    ])
+  })
+
+  it("uses the tracked app's provider when the request omits it", async () => {
+    const sf = sfAdapter()
+    const app = trackedApp({
+      provider: 'sourceforge',
+      repoOwner: '',
+      repoName: 'cudatext',
+      displayName: 'CudaText'
+    })
+    const h = makeHarness({ apps: [app], sourceforge: sf.source })
+
+    // No provider in the request: the stored SourceForge app is matched by its
+    // slug and its provider drives the source resolution.
+    await h.handlers.getGithubReleaseAssets([{ repoOwner: 'cudatext', repoName: 'cudatext' }])
+
+    expect(h.github.getGithubReleaseAssets).not.toHaveBeenCalled()
+    expect(sf.request).toHaveBeenCalledTimes(1)
   })
 
   it('rejects a blank repo owner before calling the service', async () => {

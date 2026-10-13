@@ -27,6 +27,12 @@ import type { PacstallStatus } from './pacstall-service'
  * surface it actually uses. Tests substitute these with plain stubs.
  */
 
+/**
+ * The provider-agnostic release-source port (see `release-source.ts`),
+ * re-exported here so callers find every injected port in one place.
+ */
+export type { ListAssetsOptions, ProjectReference, ReleaseSource } from './release-source'
+
 /** Narrow view of `GitHubService`. */
 export interface GitHubLike {
   getLatestRelease(

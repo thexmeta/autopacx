@@ -22,11 +22,33 @@ export const NoArgs = z.tuple([])
 
 const InstallTypeSchema = z.enum(['deb', 'rpm', 'appImage', 'flatpak', 'snap', 'binary', 'source'])
 
+/** The release providers an app's reference may name. */
+const ReleaseProviderSchema = z.enum(['github', 'sourceforge'])
+
+/**
+ * A GitHub app is identified by `owner/name`; a SourceForge project has a
+ * single slug and no owner, so an empty `repoOwner` is only valid there.
+ */
+function requireOwnerForGithub(
+  value: { readonly provider?: 'github' | 'sourceforge'; readonly repoOwner: string },
+  ctx: z.RefinementCtx
+): void {
+  if ((value.provider ?? 'github') !== 'sourceforge' && value.repoOwner.trim().length === 0) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['repoOwner'],
+      message: 'repoOwner is required unless the provider is sourceforge'
+    })
+  }
+}
+
 /** An ISO-8601 instant, as emitted by `Date.prototype.toISOString()`. */
 const IsoDateTime = z.iso.datetime({ offset: true })
 
 export const TrackedAppSchema = z.object({
   id: z.number().nullable(),
+  // Defaults to github so a legacy payload (no provider key) still parses.
+  provider: ReleaseProviderSchema.default('github'),
   repo_owner: z.string(),
   repo_name: z.string(),
   display_name: z.string(),
@@ -41,6 +63,8 @@ export const TrackedAppSchema = z.object({
   fetched_package: z.string().nullable(),
   asset_filter_pattern: z.string().nullable(),
   tag_prefix: z.string().nullable(),
+  asset_name: z.string().nullable(),
+  target_path: z.string().nullable(),
   architectures: z.array(z.string()),
   include_prerelease: z.boolean()
 })
@@ -145,18 +169,23 @@ const HttpsUrlSchema = z
 export const OpenExternalArgsSchema = z.tuple([HttpsUrlSchema])
 
 export const AddAppArgsSchema = z.tuple([
-  z.object({
-    repoOwner: z.string().min(1),
-    repoName: z.string().min(1),
-    displayName: z.string().min(1),
-    assetFilterPattern: z.string().nullable().optional(),
-    tagPrefix: z.string().nullable().optional(),
-    architectures: z.array(z.string()).optional(),
-    includePrerelease: z.boolean().optional(),
-    launchCommand: z.string().nullable().optional(),
-    packageName: z.string().nullable().optional(),
-    installType: InstallTypeSchema.nullable().optional()
-  })
+  z
+    .object({
+      provider: ReleaseProviderSchema.optional(),
+      // Validated by the refinement below: a GitHub app needs an owner, a
+      // SourceForge project does not (it has a single slug).
+      repoOwner: z.string(),
+      repoName: z.string().min(1),
+      displayName: z.string().min(1),
+      assetFilterPattern: z.string().nullable().optional(),
+      tagPrefix: z.string().nullable().optional(),
+      architectures: z.array(z.string()).optional(),
+      includePrerelease: z.boolean().optional(),
+      launchCommand: z.string().nullable().optional(),
+      packageName: z.string().nullable().optional(),
+      installType: InstallTypeSchema.nullable().optional()
+    })
+    .superRefine(requireOwnerForGithub)
 ])
 
 export const AddDebPackageArgsSchema = z.tuple([
@@ -211,17 +240,23 @@ export const SearchGithubRepositoriesArgsSchema = z.tuple([
 
 /** Parameters for the release-asset picker's asset lookup. */
 export const GetGithubReleaseAssetsArgsSchema = z.tuple([
-  z.object({
-    repoOwner: z.string().min(1),
-    repoName: z.string().min(1),
-    includePrerelease: z.boolean().optional(),
-    /** Glob pattern an asset name must match to be listed. */
-    assetFilterPattern: z.string().optional(),
-    /** Only consider releases whose tag starts with this prefix. */
-    tagPrefix: z.string().optional(),
-    /** Only consider assets matching one of these architectures. */
-    architectures: z.array(z.string()).optional()
-  })
+  z
+    .object({
+      /** The provider to query; defaults to `github`. */
+      provider: ReleaseProviderSchema.optional(),
+      // Validated by the refinement below: a GitHub repo needs an owner, a
+      // SourceForge project does not (it has a single slug).
+      repoOwner: z.string(),
+      repoName: z.string().min(1),
+      includePrerelease: z.boolean().optional(),
+      /** Glob pattern an asset name must match to be listed. */
+      assetFilterPattern: z.string().optional(),
+      /** Only consider releases whose tag starts with this prefix. */
+      tagPrefix: z.string().optional(),
+      /** Only consider assets matching one of these architectures. */
+      architectures: z.array(z.string()).optional()
+    })
+    .superRefine(requireOwnerForGithub)
 ])
 
 /** A minimal app/name shape for the install-target picker. */

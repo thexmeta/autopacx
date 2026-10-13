@@ -23,12 +23,8 @@ import { AppService } from './app-service'
 import { GitHubService } from './github-service'
 import type { HttpClient, HttpRequestInit, HttpResponse } from './http'
 import { InstallerService } from './installer-service'
-import type {
-  ExternalCheckerLike,
-  GitHubLike,
-  InstallerLike,
-  TrackedStoreLike
-} from './ports'
+import type { ExternalCheckerLike, GitHubLike, InstallerLike, TrackedStoreLike } from './ports'
+import { GitHubReleaseSource, ReleaseSourceRegistry } from './release-source'
 import { TrackedRepository } from './tracked-repository'
 
 /** The production classifier: the real installer behind the service adapter. */
@@ -39,7 +35,9 @@ function classify(filename: string, app?: TrackedApp | null): InstallType | null
 }
 
 /** A tracked Taskwire app whose own executable is the bare `taskwire` name. */
-function taskwireApp(overrides: Partial<ConstructorParameters<typeof TrackedApp>[0]> = {}): TrackedApp {
+function taskwireApp(
+  overrides: Partial<ConstructorParameters<typeof TrackedApp>[0]> = {}
+): TrackedApp {
   return new TrackedApp({
     id: 86,
     repoOwner: 'owner',
@@ -253,15 +251,21 @@ describe('taskwire binary-filter regression: explicit assetName bypass', () => {
       getLatestRelease: vi.fn(async () => releaseWith('v2.0.1', ['taskwire'])),
       getLatestReleaseWithPackageInfo: vi.fn(async () => null),
       getGithubReleaseAssets: vi.fn(async () => ({ tagName: null, assets: [], publishedAt: null })),
-      searchRepositories: vi.fn(async () => ({ total_count: 0, incomplete_results: false, items: [] }))
+      searchRepositories: vi.fn(async () => ({
+        total_count: 0,
+        incomplete_results: false,
+        items: []
+      }))
     }
     // The installer is real where it matters (the app-context gate) and
     // stubbed where it touches the machine (download/install).
     const installerStub: InstallerLike = {
-      identifyAssetType: (filename, options) =>
-        installer.identifyAssetType(filename, options),
+      identifyAssetType: (filename, options) => installer.identifyAssetType(filename, options),
       downloadFile: vi.fn(async () => '/tmp/taskwire'),
-      installPackage: vi.fn(async () => ({ launchCommand: '/usr/local/bin/taskwire', packageName: 'taskwire' })),
+      installPackage: vi.fn(async () => ({
+        launchCommand: '/usr/local/bin/taskwire',
+        packageName: 'taskwire'
+      })),
       uninstallPackage: vi.fn(async () => undefined),
       uninstallDebPackage: vi.fn(async () => undefined),
       launchApp: vi.fn(async () => undefined),
@@ -272,7 +276,7 @@ describe('taskwire binary-filter regression: explicit assetName bypass', () => {
       getExternalDebVersion: vi.fn(async () => null)
     }
     const service = new AppService({
-      github,
+      sources: new ReleaseSourceRegistry([new GitHubReleaseSource(github)]),
       installer: installerStub,
       external,
       repo: new TrackedRepository(store)

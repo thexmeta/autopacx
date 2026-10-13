@@ -47,6 +47,7 @@ describe('AddAppDialog', () => {
 
     await waitFor(() => expect(addApp).toHaveBeenCalledTimes(1))
     expect(addApp).toHaveBeenCalledWith({
+      provider: 'github',
       repoOwner: 'owner',
       repoName: 'repo',
       displayName: 'My App',
@@ -61,6 +62,54 @@ describe('AddAppDialog', () => {
     await waitFor(() => expect(onClose).toHaveBeenCalled())
   })
 
+  it('resolves a GitHub URL to the github provider', async () => {
+    const addApp = vi.fn().mockResolvedValue(1)
+    installMockApi({ addApp, getSettings: vi.fn().mockResolvedValue(settings()) })
+
+    renderWithProviders(<AddAppDialog open onClose={() => {}} />)
+
+    fireEvent.change(screen.getByLabelText('Repository'), {
+      target: { value: 'https://github.com/owner/repo' }
+    })
+    expect(await screen.findByText('Resolved: owner/repo')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'My App' } })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add app' }))
+
+    await waitFor(() => expect(addApp).toHaveBeenCalledTimes(1))
+    expect(addApp.mock.calls[0]?.[0]).toMatchObject({
+      provider: 'github',
+      repoOwner: 'owner',
+      repoName: 'repo'
+    })
+  })
+
+  it('resolves a SourceForge project URL to the sourceforge provider', async () => {
+    const addApp = vi.fn().mockResolvedValue(1)
+    installMockApi({ addApp, getSettings: vi.fn().mockResolvedValue(settings()) })
+
+    renderWithProviders(<AddAppDialog open onClose={() => {}} />)
+
+    fireEvent.change(screen.getByLabelText('Repository'), {
+      target: { value: 'https://sourceforge.net/projects/cudatext' }
+    })
+    expect(
+      await screen.findByText('Resolved: sourceforge.net/projects/cudatext')
+    ).toBeInTheDocument()
+    // The project slug auto-fills the display name.
+    expect(screen.getByLabelText('Display name')).toHaveValue('cudatext')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add app' }))
+
+    await waitFor(() => expect(addApp).toHaveBeenCalledTimes(1))
+    expect(addApp.mock.calls[0]?.[0]).toMatchObject({
+      provider: 'sourceforge',
+      repoOwner: '',
+      repoName: 'cudatext',
+      displayName: 'cudatext'
+    })
+  })
+
   it('rejects a malformed repository reference', async () => {
     const addApp = vi.fn().mockResolvedValue(1)
     installMockApi({ addApp, getSettings: vi.fn().mockResolvedValue(settings()) })
@@ -71,7 +120,27 @@ describe('AddAppDialog', () => {
     fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'My App' } })
     fireEvent.click(screen.getByRole('button', { name: 'Add app' }))
 
-    expect(await screen.findByText('Enter owner/name or a GitHub URL')).toBeInTheDocument()
+    expect(
+      await screen.findByText('Enter owner/name, a GitHub URL or a SourceForge project URL')
+    ).toBeInTheDocument()
+    expect(addApp).not.toHaveBeenCalled()
+  })
+
+  it('rejects a URL whose host is neither GitHub nor SourceForge', async () => {
+    const addApp = vi.fn().mockResolvedValue(1)
+    installMockApi({ addApp, getSettings: vi.fn().mockResolvedValue(settings()) })
+
+    renderWithProviders(<AddAppDialog open onClose={() => {}} />)
+
+    fireEvent.change(screen.getByLabelText('Repository'), {
+      target: { value: 'https://gitlab.com/owner/repo' }
+    })
+    fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'My App' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add app' }))
+
+    expect(
+      await screen.findByText('Enter owner/name, a GitHub URL or a SourceForge project URL')
+    ).toBeInTheDocument()
     expect(addApp).not.toHaveBeenCalled()
   })
 

@@ -3,7 +3,12 @@
 
 import { useEffect, useRef, useState, type JSX } from 'react'
 import { z } from 'zod'
-import { formatRepoReference, parseRepoReference, type AddAppInput } from '@core/index'
+import {
+  formatRepoReference,
+  formatRepositoryReference,
+  parseRepositoryReference,
+  type AddAppInput
+} from '@core/index'
 import { useActions } from '@renderer/src/hooks/use-actions'
 import { useSettings } from '@renderer/src/hooks/use-settings'
 import {
@@ -16,6 +21,9 @@ import { FilterPreview } from './filter-preview'
 import { useNotifications } from './notifications'
 import { Button, Checkbox, Dialog, IconButton, SelectField, TextField } from './ui'
 
+/** Shown when the Repository field is neither a GitHub nor a SourceForge reference. */
+const REPOSITORY_ERROR = 'Enter owner/name, a GitHub URL or a SourceForge project URL'
+
 /** The add-app form shape, validated before it is mapped onto `AddAppInput`. */
 const AddAppFormSchema = z.object({
   repository: z
@@ -23,8 +31,8 @@ const AddAppFormSchema = z.object({
     .min(1, 'Repository is required')
     // Only run the parse check once something was typed, so an empty field
     // reports a single "required" error rather than two.
-    .refine((value) => value.trim().length === 0 || parseRepoReference(value) !== null, {
-      message: 'Enter owner/name or a GitHub URL'
+    .refine((value) => value.trim().length === 0 || parseRepositoryReference(value) !== null, {
+      message: REPOSITORY_ERROR
     }),
   displayName: z.string().min(1, 'Display name is required'),
   assetFilterPattern: z.string(),
@@ -78,12 +86,13 @@ export type AddAppDialogProps = {
 }
 
 /**
- * Dialog for tracking a new GitHub repository.
+ * Dialog for tracking a new GitHub repository or SourceForge project.
  *
- * A single "Repository" field accepts an `owner/name` slug or a full GitHub URL
- * and is parsed with `parseRepoReference`; the resolved parts are shown as
- * helper text. Optional filter fields (asset pattern, tag prefix, architectures)
- * are seeded from the user's settings and a derived asset filter, and a live
+ * A single "Repository" field accepts an `owner/name` slug, a full GitHub URL
+ * or a `sourceforge.net/projects/<slug>` URL and is parsed with
+ * `parseRepositoryReference`; the resolved reference is shown as helper text.
+ * Optional filter fields (asset pattern, tag prefix, architectures) are seeded
+ * from the user's settings and a derived asset filter, and a live
  * {@link FilterPreview} shows what they match. Validation runs with Zod before
  * calling `addApp`; the optional fields are only sent when non-empty so the main
  * process stores `null` rather than `""`.
@@ -121,11 +130,11 @@ export function AddAppDialog({ open, onClose }: AddAppDialogProps): JSX.Element 
     formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus()
   }, [errors])
 
-  const parsedRepo = parseRepoReference(form.repository)
+  const parsedRepo = parseRepositoryReference(form.repository)
   const repositoryHint =
     parsedRepo != null
-      ? `Resolved: ${formatRepoReference(parsedRepo.owner, parsedRepo.name)}`
-      : 'owner/name or a GitHub URL'
+      ? `Resolved: ${formatRepositoryReference(parsedRepo)}`
+      : 'owner/name, a GitHub URL or a SourceForge project URL'
 
   // The architecture types the picker offers come straight from settings (Dart
   // `_availableArchitectures`), so the add-app form pre-fills the arch type.
@@ -149,7 +158,7 @@ export function AddAppDialog({ open, onClose }: AddAppDialogProps): JSX.Element 
    */
   function updateRepository(value: string): void {
     setForm((current) => {
-      const parsed = parseRepoReference(value)
+      const parsed = parseRepositoryReference(value)
       return {
         ...current,
         repository: value,
@@ -177,10 +186,15 @@ export function AddAppDialog({ open, onClose }: AddAppDialogProps): JSX.Element 
       // The session denies the `clipboard-read` permission, so the renderer
       // cannot use `navigator.clipboard`; the main process reads it instead.
       const text = (await window.autopacx.readClipboardText()).trim()
-      // Normalise a pasted GitHub URL/slug to the canonical `owner/name`, but
-      // keep unparseable text verbatim so the user can see and fix it.
-      const parsed = parseRepoReference(text)
-      updateRepository(parsed != null ? formatRepoReference(parsed.owner, parsed.name) : text)
+      // Normalise a pasted GitHub URL/slug to the canonical `owner/name`; a
+      // SourceForge URL is already canonical, and unparseable text is kept
+      // verbatim so the user can see and fix it.
+      const parsed = parseRepositoryReference(text)
+      updateRepository(
+        parsed != null && parsed.provider === 'github'
+          ? formatRepoReference(parsed.owner, parsed.name)
+          : text
+      )
     } catch {
       notify({ tone: 'warning', message: 'Could not read the clipboard.' })
     }
@@ -200,9 +214,9 @@ export function AddAppDialog({ open, onClose }: AddAppDialogProps): JSX.Element 
     }
     setErrors({})
 
-    const repo = parseRepoReference(parsed.data.repository)
+    const repo = parseRepositoryReference(parsed.data.repository)
     if (repo == null) {
-      setErrors({ repository: 'Enter owner/name or a GitHub URL' })
+      setErrors({ repository: REPOSITORY_ERROR })
       return
     }
 
@@ -211,7 +225,9 @@ export function AddAppDialog({ open, onClose }: AddAppDialogProps): JSX.Element 
       parsed.data.architectures.length > 0 ? parsed.data.architectures : fallbackArchitectures
 
     const input: AddAppInput = {
-      repoOwner: repo.owner,
+      provider: repo.provider,
+      // A SourceForge project has a single slug and no owner.
+      repoOwner: repo.provider === 'github' ? repo.owner : '',
       repoName: repo.name,
       displayName: parsed.data.displayName.trim(),
       assetFilterPattern: parsed.data.assetFilterPattern.trim() || null,
@@ -324,8 +340,9 @@ export function AddAppDialog({ open, onClose }: AddAppDialogProps): JSX.Element 
         />
         {parsedRepo != null ? (
           <FilterPreview
-            repoOwner={parsedRepo.owner}
+            repoOwner={parsedRepo.provider === 'github' ? parsedRepo.owner : ''}
             repoName={parsedRepo.name}
+            provider={parsedRepo.provider}
             includePrerelease={form.includePrerelease}
             assetFilterPattern={form.assetFilterPattern}
             tagPrefix={form.tagPrefix}

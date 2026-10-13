@@ -5,12 +5,15 @@ import { parseDateOrNull, requireDate } from '../internal/date'
 import { optionalBoolean, optionalNumber, optionalString, stringArray } from '../internal/json'
 import { installTypeFromString, type InstallType as InstallTypeValue } from './install-type'
 import { isNewerVersion, looksLikeVersion, normalizeVersion } from '../version'
+import type { ReleaseProvider } from '../github/repo-reference'
 
 const SENTINEL = Symbol('TrackedApp.unset')
 type Unset = typeof SENTINEL
 
 export interface TrackedAppInit {
   id?: number | null
+  /** The release provider this app is tracked against; defaults to `github`. */
+  provider?: ReleaseProvider
   repoOwner: string
   repoName: string
   displayName: string
@@ -25,6 +28,8 @@ export interface TrackedAppInit {
   fetchedPackage?: string | null
   assetFilterPattern?: string | null
   tagPrefix?: string | null
+  assetName?: string | null
+  targetPath?: string | null
   architectures?: string[] | null
   includePrerelease?: boolean
 }
@@ -37,6 +42,11 @@ export interface TrackedAppInit {
  */
 export class TrackedApp {
   readonly id: number | null
+  /**
+   * The release provider this app is tracked against. Never null: an absent or
+   * legacy value hydrates to `github`, so pre-discriminator rows keep working.
+   */
+  readonly provider: ReleaseProvider
   readonly repoOwner: string
   readonly repoName: string
   readonly displayName: string
@@ -53,11 +63,16 @@ export class TrackedApp {
   // Advanced filtering fields
   readonly assetFilterPattern: string | null
   readonly tagPrefix: string | null
+  /** Pinned release asset filename; null means Auto (fall back to filters). */
+  readonly assetName: string | null
+  /** Chosen install directory; null means the installer default. */
+  readonly targetPath: string | null
   readonly architectures: string[]
   readonly includePrerelease: boolean
 
   constructor(init: TrackedAppInit) {
     this.id = init.id ?? null
+    this.provider = init.provider ?? 'github'
     this.repoOwner = init.repoOwner
     this.repoName = init.repoName
     this.displayName = init.displayName
@@ -72,11 +87,17 @@ export class TrackedApp {
     this.fetchedPackage = init.fetchedPackage ?? null
     this.assetFilterPattern = init.assetFilterPattern ?? null
     this.tagPrefix = init.tagPrefix ?? null
+    this.assetName = init.assetName ?? null
+    this.targetPath = init.targetPath ?? null
     this.architectures = init.architectures ?? []
     this.includePrerelease = init.includePrerelease ?? false
   }
 
   get repoUrl(): string {
+    if (this.provider === 'sourceforge') {
+      // A SourceForge project has a single slug and no owner.
+      return `https://sourceforge.net/projects/${this.repoName}/`
+    }
     return `https://github.com/${this.repoOwner}/${this.repoName}`
   }
 
@@ -100,6 +121,7 @@ export class TrackedApp {
   toMap(): Record<string, unknown> {
     return {
       id: this.id,
+      provider: this.provider,
       repo_owner: this.repoOwner,
       repo_name: this.repoName,
       display_name: this.displayName,
@@ -114,6 +136,8 @@ export class TrackedApp {
       fetched_package: this.fetchedPackage,
       asset_filter_pattern: this.assetFilterPattern,
       tag_prefix: this.tagPrefix,
+      asset_name: this.assetName,
+      target_path: this.targetPath,
       architectures: this.architectures,
       include_prerelease: this.includePrerelease
     }
@@ -127,6 +151,7 @@ export class TrackedApp {
 
     return new TrackedApp({
       id: optionalNumber(map['id']),
+      provider: releaseProviderFromString(map['provider']),
       repoOwner: optionalString(map['repo_owner']) ?? '',
       repoName: optionalString(map['repo_name']) ?? '',
       displayName: optionalString(map['display_name']) ?? '',
@@ -141,6 +166,8 @@ export class TrackedApp {
       fetchedPackage: optionalString(map['fetched_package']),
       assetFilterPattern: optionalString(map['asset_filter_pattern']),
       tagPrefix: optionalString(map['tag_prefix']),
+      assetName: optionalString(map['asset_name']),
+      targetPath: optionalString(map['target_path']),
       architectures: stringArray(map['architectures']) ?? [],
       includePrerelease: optionalBoolean(map['include_prerelease']) ?? false
     })
@@ -149,6 +176,7 @@ export class TrackedApp {
   copyWith(
     init: {
       id?: number | null | Unset
+      provider?: ReleaseProvider
       repoOwner?: string
       repoName?: string
       displayName?: string
@@ -163,12 +191,15 @@ export class TrackedApp {
       fetchedPackage?: string | null | Unset
       assetFilterPattern?: string | null | Unset
       tagPrefix?: string | null | Unset
+      assetName?: string | null | Unset
+      targetPath?: string | null | Unset
       architectures?: string[]
       includePrerelease?: boolean
     } = {}
   ): TrackedApp {
     const {
       id = SENTINEL,
+      provider,
       repoOwner,
       repoName,
       displayName,
@@ -183,12 +214,15 @@ export class TrackedApp {
       fetchedPackage = SENTINEL,
       assetFilterPattern = SENTINEL,
       tagPrefix = SENTINEL,
+      assetName = SENTINEL,
+      targetPath = SENTINEL,
       architectures,
       includePrerelease
     } = init
 
     return new TrackedApp({
       id: id === SENTINEL ? this.id : id,
+      provider: provider ?? this.provider,
       repoOwner: repoOwner ?? this.repoOwner,
       repoName: repoName ?? this.repoName,
       displayName: displayName ?? this.displayName,
@@ -205,6 +239,8 @@ export class TrackedApp {
       assetFilterPattern:
         assetFilterPattern === SENTINEL ? this.assetFilterPattern : assetFilterPattern,
       tagPrefix: tagPrefix === SENTINEL ? this.tagPrefix : tagPrefix,
+      assetName: assetName === SENTINEL ? this.assetName : assetName,
+      targetPath: targetPath === SENTINEL ? this.targetPath : targetPath,
       architectures: architectures ?? this.architectures,
       includePrerelease: includePrerelease ?? this.includePrerelease
     })
@@ -255,4 +291,12 @@ export class TrackedApp {
 function nonBlank(value: string | null): string | null {
   if (value == null) return null
   return value.trim().length === 0 ? null : value
+}
+
+/**
+ * Coerces a raw persisted value to a known provider. A missing or unrecognised
+ * value (a legacy row, or a hand-edited one) hydrates to `github`.
+ */
+function releaseProviderFromString(value: unknown): ReleaseProvider {
+  return value === 'sourceforge' ? 'sourceforge' : 'github'
 }

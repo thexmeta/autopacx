@@ -38,6 +38,12 @@ export function AppDetailsDialog({
 
   if (!open || app == null) return null
 
+  // A SourceForge project has a single slug (no owner), so its reference is the
+  // bare repo name; a GitHub repository is displayed as `owner/repo`.
+  const isSourceforge = app.provider === 'sourceforge'
+  const reference = isSourceforge ? app.repoName : `${app.repoOwner}/${app.repoName}`
+  const openLabel = isSourceforge ? 'Open on SourceForge' : 'Open on GitHub'
+
   const busy =
     installApp.isPending ||
     uninstallApp.isPending ||
@@ -88,7 +94,7 @@ export function AppDetailsDialog({
         open={open}
         onClose={onClose}
         title={app.displayName}
-        description={`${app.repoOwner}/${app.repoName}`}
+        description={reference}
         size="md"
         footer={
           <Button variant="ghost" onClick={onClose}>
@@ -152,7 +158,7 @@ export function AppDetailsDialog({
             disabled={openExternal.isPending}
             onClick={() => openExternal.mutate(app.repoUrl)}
           >
-            {openExternal.isPending ? 'Opening…' : 'Open on GitHub'}
+            {openExternal.isPending ? 'Opening…' : openLabel}
           </Button>
         </div>
       </Dialog>
