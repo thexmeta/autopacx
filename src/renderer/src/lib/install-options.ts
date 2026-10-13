@@ -41,10 +41,8 @@ export function installedPath(app: TrackedApp): string | null {
   if (app.installType !== InstallType.binary && app.installType !== InstallType.appImage) {
     return null
   }
-  const command = app.launchCommand
-  if (command === null) return null
-  const trimmed = command.trim()
-  return trimmed.length === 0 ? null : trimmed
+  const token = firstToken(app.launchCommand)
+  return token !== null && token.startsWith('/') ? token : null
 }
 
 function firstToken(command: string | null): string | null {

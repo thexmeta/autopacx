@@ -103,6 +103,33 @@ describe('installedPath', () => {
     })
     expect(installedPath(app_)).toBeNull()
   })
+
+  it('drops trailing arguments from an installed binary launchCommand', () => {
+    const app_ = app({
+      installType: InstallType.binary,
+      installedVersion: '1.0.0',
+      launchCommand: '/usr/bin/tool --flag'
+    })
+    expect(installedPath(app_)).toBe('/usr/bin/tool')
+  })
+
+  it('returns null for an installed binary app with a bare command', () => {
+    const app_ = app({
+      installType: InstallType.binary,
+      installedVersion: '1.0.0',
+      launchCommand: 'my-tool'
+    })
+    expect(installedPath(app_)).toBeNull()
+  })
+
+  it('returns null for an installed binary app with a relative path', () => {
+    const app_ = app({
+      installType: InstallType.binary,
+      installedVersion: '1.0.0',
+      launchCommand: './tool'
+    })
+    expect(installedPath(app_)).toBeNull()
+  })
 })
 
 describe('joinInstallTarget', () => {
