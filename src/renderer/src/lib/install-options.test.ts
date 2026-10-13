@@ -2,11 +2,13 @@
 // Copyright (c) 2024 PlebOne
 
 import { describe, expect, it } from 'vitest'
+import { InstallType } from '@core/models/install-type'
 import { TrackedApp, type TrackedAppInit } from '@core/models/tracked-app'
 import {
   candidateMatchesDir,
   executableName,
   installTargetBasename,
+  installedPath,
   joinInstallTarget,
   needsInstallTarget
 } from './install-options'
@@ -41,6 +43,65 @@ describe('needsInstallTarget', () => {
     expect(needsInstallTarget('deb')).toBe(false)
     expect(needsInstallTarget('appImage')).toBe(false)
     expect(needsInstallTarget(null)).toBe(false)
+  })
+})
+
+describe('installedPath', () => {
+  it('returns the path for an installed binary app', () => {
+    const app_ = app({
+      installType: InstallType.binary,
+      installedVersion: '1.0.0',
+      launchCommand: '/home/u/.local/bin/tool'
+    })
+    expect(installedPath(app_)).toBe('/home/u/.local/bin/tool')
+  })
+
+  it('returns the path for an installed appImage app', () => {
+    const app_ = app({
+      installType: InstallType.appImage,
+      installedVersion: '1.0.0',
+      launchCommand: '/home/u/Applications/App.AppImage'
+    })
+    expect(installedPath(app_)).toBe('/home/u/Applications/App.AppImage')
+  })
+
+  it('returns null for an installed deb app even with a launchCommand', () => {
+    const app_ = app({
+      installType: InstallType.deb,
+      installedVersion: '1.0.0',
+      launchCommand: '/usr/bin/thing'
+    })
+    expect(installedPath(app_)).toBeNull()
+  })
+
+  it('returns null for rpm/flatpak apps with a null launchCommand', () => {
+    expect(
+      installedPath(
+        app({ installType: InstallType.rpm, installedVersion: '1.0.0', launchCommand: null })
+      )
+    ).toBeNull()
+    expect(
+      installedPath(
+        app({ installType: InstallType.flatpak, installedVersion: '1.0.0', launchCommand: null })
+      )
+    ).toBeNull()
+  })
+
+  it('returns null for a binary app that is not installed', () => {
+    const app_ = app({
+      installType: InstallType.binary,
+      launchCommand: '/home/u/.local/bin/tool'
+    })
+    expect(installedPath(app_)).toBeNull()
+  })
+
+  it('returns null for an installed binary app with a blank launchCommand', () => {
+    const app_ = app({
+      installType: InstallType.binary,
+      installedVersion: '1.0.0',
+      launchCommand: '   '
+    })
+    expect(installedPath(app_)).toBeNull()
   })
 })
 

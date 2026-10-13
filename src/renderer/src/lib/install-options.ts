@@ -28,6 +28,25 @@ export function needsInstallTarget(type: string | null): boolean {
   return type === InstallType.binary
 }
 
+/**
+ * The persisted absolute install path for `app`, or `null` when it has none.
+ *
+ * Only `binary` and `appImage` installs store an absolute path in
+ * `launchCommand`; every other install type either stores a command name (deb)
+ * or nothing at all. The add-time repo-name guess is not a path either, so the
+ * app must additionally be installed.
+ */
+export function installedPath(app: TrackedApp): string | null {
+  if (!app.isInstalled) return null
+  if (app.installType !== InstallType.binary && app.installType !== InstallType.appImage) {
+    return null
+  }
+  const command = app.launchCommand
+  if (command === null) return null
+  const trimmed = command.trim()
+  return trimmed.length === 0 ? null : trimmed
+}
+
 function firstToken(command: string | null): string | null {
   if (command === null) return null
   const trimmed = command.trim()

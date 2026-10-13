@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, screen } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
+import { InstallType } from '@core/models/install-type'
 import { TrackedApp } from '@core/models/tracked-app'
 import { AppList } from './app-list'
 import { installMockApi, renderWithProviders } from '@renderer/src/test-utils'
@@ -113,5 +114,78 @@ describe('AppList', () => {
     renderWithProviders(<AppList />)
 
     expect(await screen.findByText(/Released:/)).toBeInTheDocument()
+  })
+
+  it('renders the install path for an installed binary app', async () => {
+    installMockApi({
+      getApps: vi.fn().mockResolvedValue([
+        appWire({
+          id: 1,
+          displayName: 'Binary App',
+          installType: InstallType.binary,
+          installedVersion: '1.0.0',
+          launchCommand: '/home/u/.local/bin/tool'
+        })
+      ])
+    })
+
+    renderWithProviders(<AppList />)
+
+    expect(await screen.findByText('Path: /home/u/.local/bin/tool')).toBeInTheDocument()
+  })
+
+  it('renders the install path for an installed appImage app', async () => {
+    installMockApi({
+      getApps: vi.fn().mockResolvedValue([
+        appWire({
+          id: 1,
+          displayName: 'AppImage App',
+          installType: InstallType.appImage,
+          installedVersion: '1.0.0',
+          launchCommand: '/home/u/Applications/App.AppImage'
+        })
+      ])
+    })
+
+    renderWithProviders(<AppList />)
+
+    expect(await screen.findByText('Path: /home/u/Applications/App.AppImage')).toBeInTheDocument()
+  })
+
+  it('renders no path for an installed deb app', async () => {
+    installMockApi({
+      getApps: vi.fn().mockResolvedValue([
+        appWire({
+          id: 1,
+          displayName: 'Deb App',
+          installType: InstallType.deb,
+          installedVersion: '1.0.0',
+          launchCommand: '/usr/bin/thing'
+        })
+      ])
+    })
+
+    renderWithProviders(<AppList />)
+
+    await screen.findByText('Deb App')
+    expect(screen.queryByText(/Path:/)).not.toBeInTheDocument()
+  })
+
+  it('renders no path for an uninstalled binary app', async () => {
+    installMockApi({
+      getApps: vi.fn().mockResolvedValue([
+        appWire({
+          id: 1,
+          displayName: 'Uninstalled Binary',
+          installType: InstallType.binary,
+          launchCommand: '/home/u/.local/bin/tool'
+        })
+      ])
+    })
+
+    renderWithProviders(<AppList />)
+
+    await screen.findByText('Uninstalled Binary')
+    expect(screen.queryByText(/Path:/)).not.toBeInTheDocument()
   })
 })

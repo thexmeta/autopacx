@@ -14,7 +14,7 @@ import { useActions } from '@renderer/src/hooks/use-actions'
 import { useApps } from '@renderer/src/hooks/use-apps'
 import { totalCheckedItems } from '@renderer/src/hooks/use-ipc-events'
 import { formatDate } from '@renderer/src/lib/format-date'
-import { needsInstallTarget } from '@renderer/src/lib/install-options'
+import { installedPath, needsInstallTarget } from '@renderer/src/lib/install-options'
 import { BatchActionBar } from './batch-action-bar'
 import { DialogFallback } from './lazy-dialog'
 import { useNotifications } from './notifications'
@@ -99,6 +99,7 @@ function TrackedAppRow({
   const launching = launchApp.isPending && launchApp.variables === app
   const checking = checkAppUpdate.isPending && checkAppUpdate.variables === app
   const busy = installing || uninstalling || launching || checking
+  const installPath = installedPath(app)
 
   // A raw-binary install needs a destination; every other type installs to its
   // own location, so it goes straight through.
@@ -146,6 +147,7 @@ function TrackedAppRow({
           Latest: {app.latestVersion ?? '—'}
         </span>
         {app.latestReleaseDate ? <span>Released: {formatDate(app.latestReleaseDate)}</span> : null}
+        {installPath ? <span className="break-all">Path: {installPath}</span> : null}
       </div>
 
       {!multiSelect ? (
