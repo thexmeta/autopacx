@@ -165,6 +165,22 @@ function errorMessage(error: unknown): string {
 }
 
 /**
+ * Builds the app service over the same dependencies the IPC handlers use, so
+ * the request handlers and the startup reconcile pass share one construction
+ * (and therefore one repository view of the store).
+ */
+export function createAppService(
+  deps: Pick<IpcDependencies, 'store' | 'sources' | 'installer' | 'external'>
+): AppService {
+  return new AppService({
+    sources: deps.sources,
+    installer: deps.installer,
+    external: deps.external,
+    repo: new TrackedRepository(deps.store)
+  })
+}
+
+/**
  * Builds the handlers backing every IPC channel.
  *
  * Each handler validates its own arguments against its Zod request schema and
@@ -176,12 +192,7 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
   const { store, installer, token, config, debugLog, pacstall, pacstallRegistry } = deps
 
   const repo = new TrackedRepository(store)
-  const appService = new AppService({
-    sources: deps.sources,
-    installer: deps.installer,
-    external: deps.external,
-    repo
-  })
+  const appService = createAppService(deps)
   const debService = new DebService({
     database: deps.database,
     installer: deps.installer,
@@ -316,20 +327,10 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
     uninstallApp: async (args) => {
       const [map] = AppArgSchema.parse(args)
       const app = TrackedApp.fromMap(map)
-      return withProgress('uninstallApp', app.displayName, async () => {
-        await installer.uninstallPackage(app)
-        // Clear the persisted install state so the row no longer reports the
-        // package as installed (restores the Dart `home_screen.dart` behaviour).
-        const updated = app.copyWith({
-          installedVersion: null,
-          installType: null,
-          launchCommand: null,
-          packageName: null,
-          lastChecked: new Date()
-        })
-        await repo.updateApp(updated)
-        return undefined
-      })
+      // Route through AppService so the install-verification gate (and its
+      // "<displayName> is not installed" message) matches launchApp, and a
+      // detected dpkg package is removed through the package manager.
+      return withProgress('uninstallApp', app.displayName, () => appService.uninstallApp(app))
     },
 
     uninstallDebPackage: async (args) => {
@@ -438,7 +439,9 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
 
     launchApp: async (args) => {
       const [map] = AppArgSchema.parse(args)
-      await installer.launchApp(TrackedApp.fromMap(map))
+      // Route through AppService so a self-healed launch command is persisted
+      // for the next launch; the renderer still gets no return value.
+      await appService.launchApp(TrackedApp.fromMap(map))
       return undefined
     },
 

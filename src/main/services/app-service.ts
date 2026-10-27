@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 PlebOne
 
+import { constants } from 'node:fs'
+import { access, stat } from 'node:fs/promises'
 import type { AddAppInput, InstallOptions } from '@core/api'
-import type { InstallType } from '@core/models/install-type'
+import { InstallType } from '@core/models/install-type'
 import { TrackedApp } from '@core/models/tracked-app'
 import type { ExternalCheckerLike, InstallerLike } from './ports'
 import { projectReferenceFor, type ReleaseSourceRegistry } from './release-source'
@@ -150,18 +152,303 @@ export class AppService {
       publishedAt = info?.release.publishedAt ?? null
     }
 
-    const extVersion = await external.getExternalVersion(app)
-    if (latestTag === null && extVersion === null) return app
+    // ONE verification: the launch ladder resolves the app's command and, for
+    // a row without a package name, detects the owning package. The returned
+    // app carries that detected package so the SAME verified package drives
+    // both the launch resolution and the installed-version lookup below.
+    const {
+      launchCommand,
+      app: verified,
+      verified: verifiedInstalled
+    } = await this.resolveInstallEvidence(app)
+    // The installed version is DERIVED from verified evidence only. A version
+    // the system can re-derive (`externalVersion`) is authoritative and itself
+    // proves the install. When it cannot be re-derived, the stored version is
+    // KEPT only if the install still verifies — a resolving launch command
+    // (incl. an absolute AppImage path) or an owning dpkg package — and is
+    // otherwise CLEARED to null, so a row whose app was removed self-heals on
+    // the next check. `latest*` stay the remote's last-known values; those
+    // legitimately persist.
+    const externalVersion = await external.getExternalVersion(verified)
+    const installedVersion = externalVersion ?? (verifiedInstalled ? app.installedVersion : null)
+
+    const changed =
+      latestTag !== null || installedVersion !== app.installedVersion || launchCommand !== null
+    if (!changed) return app
 
     const updated = app.copyWith({
       latestVersion: latestTag ?? app.latestVersion,
-      installedVersion: extVersion ?? app.installedVersion,
+      installedVersion,
       latestReleaseDate: publishedAt ?? app.latestReleaseDate,
       fetchedPackage: packageName ?? app.fetchedPackage,
+      launchCommand: launchCommand ?? app.launchCommand,
       lastChecked: new Date()
     })
     await repo.updateApp(updated)
     return updated
+  }
+
+  /**
+   * Resolves the install evidence `check` needs: the launch command to persist
+   * (or null when the stored one still resolves), the app carrying the detected
+   * owning package, and whether the install verifies.
+   *
+   * A stored command that still resolves — an executable regular file, or a
+   * bare name found on PATH — is left untouched and the app is returned as-is.
+   * Otherwise the installer's launch ladder re-derives the real command from
+   * the owning package's payload (so an app installed outside AutoPacX, or one
+   * whose binary was renamed, heals on the next check). A row without a package
+   * name is probed for its owning dpkg package first, so the ladder has a
+   * payload to consult; that detected name is returned on the app so the caller
+   * derives the installed version from the SAME package (one source of truth).
+   *
+   * `verified` is the launch path's rule (see `probeInstall`), so `check` clears
+   * a stored version only when the install is not verifiable.
+   */
+  private async resolveInstallEvidence(
+    app: TrackedApp
+  ): Promise<{ launchCommand: string | null; app: TrackedApp; verified: boolean }> {
+    const stored = app.launchCommand
+    if (stored != null && stored.length > 0 && (await this.commandResolves(stored))) {
+      return { launchCommand: null, app, verified: true }
+    }
+
+    const { app: target, verified, command } = await this.probeInstall(app)
+    const launchCommand = command != null && command !== stored ? command : null
+    return { launchCommand, app: target, verified }
+  }
+
+  /**
+   * Whether `command`'s executable resolves to a runnable file (or a PATH
+   * name): an executable regular file, matching the installer ladder's
+   * `commandUsable`. A directory is "executable" (searchable) and a merely
+   * present file is not runnable, so neither counts — a stored command pointing
+   * at one is treated as non-resolving and healed on the next check.
+   */
+  private async commandResolves(command: string): Promise<boolean> {
+    const trimmed = command.trim()
+    if (trimmed.length === 0) return false
+    // Mirror the ladder: a path that itself contains spaces
+    // (`/opt/My App/bin/app`) is checked whole; a command carrying arguments
+    // (`code --no-sandbox`) is checked by its executable token; a bare name is
+    // resolved on PATH.
+    if (trimmed.includes('/')) {
+      if (await this.isExecutableFile(trimmed)) return true
+      const token = trimmed.split(/\s+/)[0]
+      return token !== trimmed && (await this.isExecutableFile(token))
+    }
+    const name = trimmed.split(/\s+/)[0]
+    return (await this.deps.external.isExecutableOnPath?.(name)) ?? false
+  }
+
+  /**
+   * Whether `candidate` is an existing executable regular file (X_OK) — the
+   * same rule the installer ladder applies, so a directory or a non-executable
+   * file never resolves.
+   */
+  private async isExecutableFile(candidate: string): Promise<boolean> {
+    try {
+      if (!(await stat(candidate)).isFile()) return false
+      await access(candidate, constants.X_OK)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * One dpkg probe and one ladder pass, shared by the launch gate
+   * (`verifyInstall`) and `check`'s heal so both apply the identical rule.
+   *
+   * Detects `app`'s owning dpkg package (when the row lacks one) and whether its
+   * install is backed by evidence on this system: the installer's launch ladder
+   * resolves a usable command for it, or the system reports an owning dpkg
+   * package as installed. Returns the app carrying the detected package name so
+   * the caller reuses it instead of probing dpkg a second time (the launch-heal
+   * path needs the same name), the command the ladder resolved (null when
+   * nothing resolved), and whether the install verifies. A stale row (an
+   * `installedVersion`/`installType` left over from a removed install) resolves
+   * nothing and names no installed package, so Launch/Uninstall can fail with a
+   * clear "<displayName> is not installed" instead of a raw ENOENT or a
+   * "missing package info" message.
+   */
+  private async probeInstall(
+    app: TrackedApp
+  ): Promise<{ app: TrackedApp; verified: boolean; command: string | null }> {
+    const { external, installer } = this.deps
+    // Give the ladder the owning package name when the row lacks one, so its
+    // payload can be consulted; the same probe is package evidence below.
+    let target = app
+    let detected: string | null = null
+    let probed = false
+    if (
+      external.findInstalledPackage != null &&
+      (app.packageName == null || app.packageName.length === 0)
+    ) {
+      probed = true
+      detected = await external.findInstalledPackage(app)
+      if (detected != null && detected.length > 0) {
+        target = app.copyWith({ packageName: detected })
+      }
+    }
+
+    let command: string | null = null
+    if (installer.resolveLaunchCommand != null) {
+      command = (await installer.resolveLaunchCommand(target)) ?? null
+      if (command != null) return { app: target, verified: true, command }
+    }
+    // Nothing resolves; an owning dpkg package the system still reports is the
+    // remaining evidence. Only probe if the first pass did not already.
+    if (!probed && external.findInstalledPackage != null) {
+      detected = await external.findInstalledPackage(app)
+    }
+    return { app: target, verified: detected != null && detected.length > 0, command }
+  }
+
+  /** The launch gate's view of `probeInstall`: the app and whether it verifies. */
+  private async verifyInstall(app: TrackedApp): Promise<{ app: TrackedApp; verified: boolean }> {
+    const { app: target, verified } = await this.probeInstall(app)
+    return { app: target, verified }
+  }
+
+  /**
+   * Persists the cleared install state for a row whose install is not
+   * verifiable on this system: every install-derived field a removed install
+   * leaves behind is nulled and `lastChecked` refreshed, so a Launch/Uninstall
+   * attempt (or the startup reconcile) self-corrects the row instead of only
+   * reporting the error.
+   *
+   * A row that is already clear is left untouched, so a tracked-but-never-
+   * installed app never churns the store on every reconcile pass.
+   */
+  private async clearInstallState(app: TrackedApp): Promise<void> {
+    if (
+      app.installedVersion === null &&
+      app.installType === null &&
+      app.launchCommand === null &&
+      app.packageName === null
+    ) {
+      return
+    }
+    const updated = app.copyWith({
+      installedVersion: null,
+      installType: null,
+      launchCommand: null,
+      packageName: null,
+      lastChecked: new Date()
+    })
+    await this.deps.repo.updateApp(updated)
+  }
+
+  /**
+   * Reconciles every tracked app's persisted install state against LOCAL
+   * evidence only — the launch ladder and dpkg via {@link verifyInstall} — with
+   * no network access.
+   *
+   * An install that no longer verifies on this system has its install-derived
+   * state cleared and persisted, so a stale "installed" row self-corrects on
+   * the next launch instead of waiting for a manual Check; a genuinely
+   * installed app is left untouched. A per-app failure is isolated so one bad
+   * row cannot abort the pass, and the whole pass is best-effort so it can
+   * never block startup.
+   */
+  async reconcileInstallState(): Promise<void> {
+    for (const app of await this.deps.repo.listApps()) {
+      try {
+        const { verified } = await this.verifyInstall(app)
+        if (!verified) await this.clearInstallState(app)
+      } catch {
+        // One unverifiable row must not abort the reconcile of the rest.
+      }
+    }
+  }
+
+  /**
+   * Launches `app` through the installer and persists a corrected command.
+   *
+   * The installer self-heals a stored command that no longer resolves by
+   * re-deriving it from the package's own payload, and returns the command it
+   * actually used. When that effective command is non-null and differs from
+   * the one the app stores, the correction is persisted so the next launch is
+   * a direct hit. A null result and an unchanged command both write nothing,
+   * so a plain successful launch never churns the store.
+   *
+   * An app installed outside AutoPacX carries no package name, so the heal
+   * would have nothing to resolve the command from. The owning dpkg package is
+   * detected here and handed to the installer (and persisted when it changes)
+   * so the heal can resolve the real binary via the package's `.desktop` Exec.
+   *
+   * An app with no verifiable install self-corrects first: the cleared install
+   * state is persisted (see {@link clearInstallState}) and only then is
+   * `<displayName> is not installed` thrown, so a Launch attempt heals a stale
+   * row without a manual Check. Once the install verifies, a launch failure is
+   * rethrown unchanged (the installer already surfaces why the spawn failed).
+   */
+  async launchApp(app: TrackedApp): Promise<TrackedApp> {
+    const { installer, repo } = this.deps
+    // ONE dpkg probe: `verifyInstall` detects the owning package (when the row
+    // lacks one) and returns the app carrying it, so the launch heal reuses the
+    // same name instead of probing again.
+    const { app: target, verified } = await this.verifyInstall(app)
+    if (!verified) {
+      // Persist the cleared state so the row self-corrects without a manual
+      // Check, then surface the not-installed error.
+      await this.clearInstallState(app)
+      throw new Error(`${app.displayName} is not installed`)
+    }
+    const effective = await installer.launchApp(target)
+    const launchCommandChanged = effective != null && effective !== app.launchCommand
+    const packageNameChanged = target.packageName !== app.packageName
+    if (!launchCommandChanged && !packageNameChanged) return app
+    const updated = app.copyWith({
+      launchCommand: launchCommandChanged ? effective : undefined,
+      packageName: packageNameChanged ? target.packageName : undefined
+    })
+    await repo.updateApp(updated)
+    return updated
+  }
+
+  /**
+   * Uninstalls `app` through the installer and clears the tracked install
+   * state.
+   *
+   * The IPC layer used to own these steps; they live here now so the
+   * verification gate and the message match `launchApp` exactly. An app with
+   * no verifiable install self-corrects first — the cleared state is persisted
+   * (see {@link clearInstallState}) — and then throws
+   * `<displayName> is not installed` instead of reaching the installer's
+   * "missing package info" error.
+   *
+   * A system package detected via dpkg whose install type was never recorded
+   * (e.g. an app adopted from the OS) is uninstalled as a deb: the detected
+   * package name is handed to the installer with the deb type so the package
+   * manager removes it.
+   */
+  async uninstallApp(app: TrackedApp): Promise<void> {
+    const { installer, repo } = this.deps
+    // ONE dpkg probe, shared by the verification gate and the deb fallback.
+    const { app: target, verified } = await this.verifyInstall(app)
+    if (!verified) {
+      // Persist the cleared state so the row self-corrects without a manual
+      // Check, then surface the not-installed error.
+      await this.clearInstallState(app)
+      throw new Error(`${app.displayName} is not installed`)
+    }
+    const uninstallTarget =
+      target.installType == null && target.packageName != null
+        ? target.copyWith({ installType: InstallType.deb })
+        : target
+    await installer.uninstallPackage(uninstallTarget)
+    // Clear the persisted install state so the row no longer reports the
+    // package as installed (restores the Dart `home_screen.dart` behaviour).
+    const updated = app.copyWith({
+      installedVersion: null,
+      installType: null,
+      launchCommand: null,
+      packageName: null,
+      lastChecked: new Date()
+    })
+    await repo.updateApp(updated)
   }
 
   /** Registers a new tracked app; throws when the repo is already tracked. */

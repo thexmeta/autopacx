@@ -268,7 +268,7 @@ describe('taskwire binary-filter regression: explicit assetName bypass', () => {
       })),
       uninstallPackage: vi.fn(async () => undefined),
       uninstallDebPackage: vi.fn(async () => undefined),
-      launchApp: vi.fn(async () => undefined),
+      launchApp: vi.fn(async () => null),
       launchDebPackage: vi.fn(async () => undefined)
     }
     const external: ExternalCheckerLike = {

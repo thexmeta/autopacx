@@ -1,0 +1,9 @@
+[Desktop Entry]
+Categories=
+Comment=Personal knowledge and life management app
+Exec=tolaria
+StartupWMClass=tolaria
+Icon=tolaria
+Name=Tolaria
+Terminal=false
+Type=Application

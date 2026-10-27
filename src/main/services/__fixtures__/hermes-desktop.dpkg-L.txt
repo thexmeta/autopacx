@@ -1,0 +1,192 @@
+/.
+/opt
+/opt/Hermes One
+/opt/Hermes One/hermes-desktop
+/opt/Hermes One/LICENSES.chromium.html
+/opt/Hermes One/libvk_swiftshader.so
+/opt/Hermes One/chrome-sandbox
+/opt/Hermes One/chrome_crashpad_handler
+/opt/Hermes One/resources.pak
+/opt/Hermes One/resources
+/opt/Hermes One/resources/app.asar.unpacked
+/opt/Hermes One/resources/app.asar.unpacked/resources
+/opt/Hermes One/resources/app.asar.unpacked/resources/icon.png
+/opt/Hermes One/resources/app.asar.unpacked/node_modules
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds/linuxmusl-x64.node
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds/darwin-arm64.node
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds/linuxmusl-arm64.node
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds/darwin-x64.node
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds/win32-x64.node
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds/linux-x64.node
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds/linux-arm64.node
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds/win32-arm64.node
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/addon.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/better_sqlite3.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/statement-iterator.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/backup.hpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/statement.hpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/database.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/statement.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/statement-iterator.hpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/database.hpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/backup.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/row-builder.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/data-converter.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/bind-map.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/data.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/binder.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/query-macros.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/custom-aggregate.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/macros.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/custom-table.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/constants.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/custom-function.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/helpers.cpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/row-builder.hpp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/package.json
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/sqlite3
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/sqlite3/sqlite3.c
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/sqlite3/sqlite3ext.h
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/sqlite3/sqlite3.h
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/copy.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/defines.gypi
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/download.sh
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/patches
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/patches/1208.patch
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/common.gypi
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/sqlite3.gyp
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/deps/test_extension.c
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/LICENSE
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/darwin-arm64.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/database.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/win32-x64.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/linuxmusl-arm64.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/methods
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/methods/pragma.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/methods/transaction.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/methods/wrappers.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/methods/explain.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/methods/table.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/methods/aggregate.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/methods/backup.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/methods/inspect.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/methods/function.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/methods/serialize.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/darwin-x64.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/linux-x64.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/linux-arm64.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/binding.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/util.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/linuxmusl-x64.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/index.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/sqlite-error.js
+/opt/Hermes One/resources/app.asar.unpacked/node_modules/better-sqlite3/lib/win32-arm64.js
+/opt/Hermes One/resources/apparmor-profile
+/opt/Hermes One/resources/package-type
+/opt/Hermes One/resources/app-update.yml
+/opt/Hermes One/resources/app.asar
+/opt/Hermes One/libffmpeg.so
+/opt/Hermes One/chrome_200_percent.pak
+/opt/Hermes One/chrome_100_percent.pak
+/opt/Hermes One/libvulkan.so.1
+/opt/Hermes One/vk_swiftshader_icd.json
+/opt/Hermes One/icudtl.dat
+/opt/Hermes One/LICENSE.electron.txt
+/opt/Hermes One/snapshot_blob.bin
+/opt/Hermes One/locales
+/opt/Hermes One/locales/lt.pak
+/opt/Hermes One/locales/ca.pak
+/opt/Hermes One/locales/fi.pak
+/opt/Hermes One/locales/te.pak
+/opt/Hermes One/locales/sk.pak
+/opt/Hermes One/locales/hi.pak
+/opt/Hermes One/locales/it.pak
+/opt/Hermes One/locales/et.pak
+/opt/Hermes One/locales/th.pak
+/opt/Hermes One/locales/mr.pak
+/opt/Hermes One/locales/da.pak
+/opt/Hermes One/locales/en-GB.pak
+/opt/Hermes One/locales/ru.pak
+/opt/Hermes One/locales/fr.pak
+/opt/Hermes One/locales/de.pak
+/opt/Hermes One/locales/pl.pak
+/opt/Hermes One/locales/id.pak
+/opt/Hermes One/locales/zh-TW.pak
+/opt/Hermes One/locales/es-419.pak
+/opt/Hermes One/locales/fil.pak
+/opt/Hermes One/locales/vi.pak
+/opt/Hermes One/locales/pt-BR.pak
+/opt/Hermes One/locales/nl.pak
+/opt/Hermes One/locales/sw.pak
+/opt/Hermes One/locales/en-US.pak
+/opt/Hermes One/locales/ja.pak
+/opt/Hermes One/locales/pt-PT.pak
+/opt/Hermes One/locales/sv.pak
+/opt/Hermes One/locales/af.pak
+/opt/Hermes One/locales/cs.pak
+/opt/Hermes One/locales/bg.pak
+/opt/Hermes One/locales/nb.pak
+/opt/Hermes One/locales/he.pak
+/opt/Hermes One/locales/tr.pak
+/opt/Hermes One/locales/sr.pak
+/opt/Hermes One/locales/bn.pak
+/opt/Hermes One/locales/el.pak
+/opt/Hermes One/locales/uk.pak
+/opt/Hermes One/locales/es.pak
+/opt/Hermes One/locales/lv.pak
+/opt/Hermes One/locales/kn.pak
+/opt/Hermes One/locales/gu.pak
+/opt/Hermes One/locales/sl.pak
+/opt/Hermes One/locales/zh-CN.pak
+/opt/Hermes One/locales/hu.pak
+/opt/Hermes One/locales/ar.pak
+/opt/Hermes One/locales/ro.pak
+/opt/Hermes One/locales/ml.pak
+/opt/Hermes One/locales/ta.pak
+/opt/Hermes One/locales/am.pak
+/opt/Hermes One/locales/ko.pak
+/opt/Hermes One/locales/fa.pak
+/opt/Hermes One/locales/ms.pak
+/opt/Hermes One/locales/hr.pak
+/opt/Hermes One/locales/ur.pak
+/opt/Hermes One/v8_context_snapshot.bin
+/usr
+/usr/share
+/usr/share/icons
+/usr/share/icons/hicolor
+/usr/share/icons/hicolor/32x32
+/usr/share/icons/hicolor/32x32/apps
+/usr/share/icons/hicolor/32x32/apps/hermes-desktop.png
+/usr/share/icons/hicolor/16x16
+/usr/share/icons/hicolor/16x16/apps
+/usr/share/icons/hicolor/16x16/apps/hermes-desktop.png
+/usr/share/icons/hicolor/512x512
+/usr/share/icons/hicolor/512x512/apps
+/usr/share/icons/hicolor/512x512/apps/hermes-desktop.png
+/usr/share/icons/hicolor/24x24
+/usr/share/icons/hicolor/24x24/apps
+/usr/share/icons/hicolor/24x24/apps/hermes-desktop.png
+/usr/share/icons/hicolor/256x256
+/usr/share/icons/hicolor/256x256/apps
+/usr/share/icons/hicolor/256x256/apps/hermes-desktop.png
+/usr/share/icons/hicolor/128x128
+/usr/share/icons/hicolor/128x128/apps
+/usr/share/icons/hicolor/128x128/apps/hermes-desktop.png
+/usr/share/icons/hicolor/48x48
+/usr/share/icons/hicolor/48x48/apps
+/usr/share/icons/hicolor/48x48/apps/hermes-desktop.png
+/usr/share/icons/hicolor/64x64
+/usr/share/icons/hicolor/64x64/apps
+/usr/share/icons/hicolor/64x64/apps/hermes-desktop.png
+/usr/share/doc
+/usr/share/doc/hermes-desktop
+/usr/share/doc/hermes-desktop/changelog.gz
+/usr/share/applications
+/usr/share/applications/hermes-desktop.desktop

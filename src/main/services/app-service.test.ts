@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 PlebOne
 
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { InstallType } from '@core/models/install-type'
 import { Release, ReleaseAsset } from '@core/models/release'
 import { TrackedApp } from '@core/models/tracked-app'
@@ -86,11 +89,12 @@ function sfAdapter(): { source: SourceForgeReleaseSource; request: HttpClient['r
 
 function makeService(init: { apps?: TrackedApp[]; sourceforge?: ReleaseSource } = {}) {
   let apps = [...(init.apps ?? [])]
+  const writeApps = vi.fn(async (next: readonly TrackedApp[]) => {
+    apps = [...next]
+  })
   const store: TrackedStoreLike = {
     readApps: async () => [...apps],
-    writeApps: async (next) => {
-      apps = [...next]
-    },
+    writeApps,
     readDebPackages: async () => [],
     writeDebPackages: async () => undefined,
     readPacstallPackages: async () => [],
@@ -102,6 +106,7 @@ function makeService(init: { apps?: TrackedApp[]; sourceforge?: ReleaseSource } 
     getGithubReleaseAssets: vi.fn(),
     searchRepositories: vi.fn()
   }
+  const resolveLaunchCommand = vi.fn()
   const installer: InstallerLike = {
     identifyAssetType: vi.fn(),
     downloadFile: vi.fn(),
@@ -109,11 +114,16 @@ function makeService(init: { apps?: TrackedApp[]; sourceforge?: ReleaseSource } 
     uninstallPackage: vi.fn(),
     uninstallDebPackage: vi.fn(),
     launchApp: vi.fn(),
+    resolveLaunchCommand,
     launchDebPackage: vi.fn()
   }
+  const findInstalledPackage = vi.fn()
+  const isExecutableOnPath = vi.fn()
   const external: ExternalCheckerLike = {
     getExternalVersion: vi.fn(),
-    getExternalDebVersion: vi.fn()
+    getExternalDebVersion: vi.fn(),
+    findInstalledPackage,
+    isExecutableOnPath
   }
   // The production wiring: the GitHub adapter over the GitHub stub, plus an
   // optional SourceForge adapter. GitHub behaviour stays delegated unchanged.
@@ -127,7 +137,18 @@ function makeService(init: { apps?: TrackedApp[]; sourceforge?: ReleaseSource } 
     external,
     repo: new TrackedRepository(store)
   })
-  return { service, github, installer, external, sources, getApps: () => apps }
+  return {
+    service,
+    github,
+    installer,
+    external,
+    sources,
+    writeApps,
+    getApps: () => apps,
+    findInstalledPackage,
+    isExecutableOnPath,
+    resolveLaunchCommand
+  }
 }
 
 describe('AppService.install', () => {
@@ -512,6 +533,593 @@ describe('AppService.check', () => {
     const updated = await h.service.check(trackedApp({ targetPath: '/opt/stored' }))
 
     expect(updated.targetPath).toBe('/opt/stored')
+  })
+
+  it('fills and persists a null launch command from the detected dpkg package', async () => {
+    const app = trackedApp({ launchCommand: null })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v3.0.0'),
+      packageName: 'app.deb',
+      downloadUrl: 'https://example.com/app.deb',
+      releaseDate: null
+    })
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app-pkg')
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('/usr/bin/app')
+
+    const updated = await h.service.check(app)
+
+    expect(h.findInstalledPackage).toHaveBeenCalledWith(app)
+    const passed = vi.mocked(h.resolveLaunchCommand).mock.calls[0]?.[0]
+    expect(passed?.packageName).toBe('app-pkg')
+    expect(updated.launchCommand).toBe('/usr/bin/app')
+    expect(h.getApps()[0]?.launchCommand).toBe('/usr/bin/app')
+  })
+
+  it('replaces and persists a stale non-resolving path command', async () => {
+    // A stored absolute path that does not exist on disk.
+    const app = trackedApp({ launchCommand: '/nonexistent/dir/app' })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v3.0.0'),
+      packageName: 'app.deb',
+      downloadUrl: 'https://example.com/app.deb',
+      releaseDate: null
+    })
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app-pkg')
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('/usr/bin/app')
+
+    const updated = await h.service.check(app)
+
+    expect(updated.launchCommand).toBe('/usr/bin/app')
+    expect(h.getApps()[0]?.launchCommand).toBe('/usr/bin/app')
+  })
+
+  it('replaces and persists a stale bare name that is not on PATH', async () => {
+    const app = trackedApp({ launchCommand: 'stale-command' })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v3.0.0'),
+      packageName: 'app.deb',
+      downloadUrl: 'https://example.com/app.deb',
+      releaseDate: null
+    })
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+    vi.mocked(h.isExecutableOnPath).mockResolvedValue(false)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app-pkg')
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('/usr/bin/app')
+
+    const updated = await h.service.check(app)
+
+    expect(h.isExecutableOnPath).toHaveBeenCalledWith('stale-command')
+    expect(updated.launchCommand).toBe('/usr/bin/app')
+    expect(h.getApps()[0]?.launchCommand).toBe('/usr/bin/app')
+  })
+
+  it('leaves a resolvable launch command untouched', async () => {
+    const app = trackedApp({ launchCommand: 'resolvable' })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+    vi.mocked(h.isExecutableOnPath).mockResolvedValue(true)
+
+    const updated = await h.service.check(app)
+
+    expect(updated).toBe(app)
+    expect(h.findInstalledPackage).not.toHaveBeenCalled()
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('is a no-op when no dpkg package is detected', async () => {
+    const app = trackedApp({ launchCommand: null })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+
+    const updated = await h.service.check(app)
+
+    expect(updated).toBe(app)
+    // The ladder is still consulted (it may resolve a name via PATH) but
+    // resolves nothing, so nothing is persisted.
+    expect(h.resolveLaunchCommand).toHaveBeenCalled()
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('still persists a resolved command on the early-return path', async () => {
+    const app = trackedApp({ launchCommand: null })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app-pkg')
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('/usr/bin/app')
+
+    const updated = await h.service.check(app)
+
+    expect(updated.launchCommand).toBe('/usr/bin/app')
+    expect(h.getApps()[0]?.launchCommand).toBe('/usr/bin/app')
+    expect(h.writeApps).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears a stale installed version when nothing verifies (self-healing)', async () => {
+    // A sigma/spacedrive-shaped row: it reports v1.0.0 but nothing on the
+    // system backs the install, so the version must be cleared, not carried.
+    const app = trackedApp({ installedVersion: 'v1.0.0', launchCommand: '/opt/gone/app' })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+    vi.mocked(h.isExecutableOnPath).mockResolvedValue(false)
+
+    const updated = await h.service.check(app)
+
+    expect(updated.installedVersion).toBeNull()
+    expect(h.getApps()[0]?.installedVersion).toBeNull()
+    expect(h.writeApps).toHaveBeenCalledTimes(1)
+  })
+
+  it('derives the installed version of a genuinely installed app', async () => {
+    const app = trackedApp({
+      installedVersion: '1.9.0',
+      launchCommand: 'app',
+      packageName: 'app-pkg'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue('2.0.0')
+    // The stored command resolves, so the install is verified without a probe.
+    vi.mocked(h.isExecutableOnPath).mockResolvedValue(true)
+
+    const updated = await h.service.check(app)
+
+    expect(updated.installedVersion).toBe('2.0.0')
+    expect(h.getApps()[0]?.installedVersion).toBe('2.0.0')
+  })
+
+  it('writes nothing when the derived version already matches', async () => {
+    const app = trackedApp({
+      installedVersion: '2.0.0',
+      launchCommand: 'app',
+      packageName: 'app-pkg'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue('2.0.0')
+    vi.mocked(h.isExecutableOnPath).mockResolvedValue(true)
+
+    const updated = await h.service.check(app)
+
+    expect(updated).toBe(app)
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('derives the version from the same package the launch resolution confirmed', async () => {
+    const app = trackedApp({ launchCommand: null, packageName: null })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app-pkg')
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('/usr/bin/app')
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue('3.1.4')
+
+    const updated = await h.service.check(app)
+
+    // The verified package drives the launch command...
+    const launchTarget = vi.mocked(h.resolveLaunchCommand).mock.calls[0]?.[0]
+    expect(launchTarget?.packageName).toBe('app-pkg')
+    // ...and the SAME package drives the installed-version lookup.
+    const versionTarget = vi.mocked(h.external.getExternalVersion).mock.calls[0]?.[0]
+    expect(versionTarget?.packageName).toBe('app-pkg')
+    expect(updated.launchCommand).toBe('/usr/bin/app')
+    expect(updated.installedVersion).toBe('3.1.4')
+  })
+})
+
+describe('AppService.check launch command resolution', () => {
+  let tmp: string
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-appsvc-'))
+  })
+
+  afterEach(async () => {
+    await rm(tmp, { recursive: true, force: true })
+  })
+
+  it('leaves an existing executable path that contains a space untouched', async () => {
+    const spaced = join(tmp, 'My App', 'app')
+    await mkdir(join(tmp, 'My App'))
+    // A real launch command is executable (X_OK); the space is what is under
+    // test here, not the execute bit.
+    await writeFile(spaced, '#!/bin/sh\n', { mode: 0o755 })
+
+    const app = trackedApp({ launchCommand: spaced })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+
+    const updated = await h.service.check(app)
+
+    expect(updated).toBe(app)
+    expect(h.findInstalledPackage).not.toHaveBeenCalled()
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('resolves a bare name with arguments via its first token', async () => {
+    const app = trackedApp({ launchCommand: 'myapp --flag' })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+    vi.mocked(h.isExecutableOnPath).mockResolvedValue(true)
+
+    const updated = await h.service.check(app)
+
+    expect(h.isExecutableOnPath).toHaveBeenCalledWith('myapp')
+    expect(updated).toBe(app)
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('treats a non-existent path containing a space as unresolvable', async () => {
+    const app = trackedApp({ launchCommand: '/opt/My App/bin/app' })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app-pkg')
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('/usr/bin/app')
+
+    const updated = await h.service.check(app)
+
+    expect(updated.launchCommand).toBe('/usr/bin/app')
+    expect(h.getApps()[0]?.launchCommand).toBe('/usr/bin/app')
+  })
+
+  it('treats a stored command pointing at a directory as non-resolving', async () => {
+    // A directory is "executable" (searchable) to `access`, so it must not
+    // count as a runnable launch command; the ladder heals it.
+    const dir = join(tmp, 'not-a-binary')
+    await mkdir(dir)
+    const app = trackedApp({ launchCommand: dir })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app-pkg')
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('/usr/bin/app')
+
+    const updated = await h.service.check(app)
+
+    expect(updated.launchCommand).toBe('/usr/bin/app')
+    expect(h.getApps()[0]?.launchCommand).toBe('/usr/bin/app')
+  })
+
+  it('treats a stored command pointing at a non-executable file as non-resolving', async () => {
+    // A file without the execute bit merely exists; it cannot be launched, so
+    // the ladder re-derives a real command.
+    const file = join(tmp, 'not-executable')
+    await writeFile(file, 'data', { mode: 0o644 })
+    const app = trackedApp({ launchCommand: file })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue(null)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app-pkg')
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('/usr/bin/app')
+
+    const updated = await h.service.check(app)
+
+    expect(updated.launchCommand).toBe('/usr/bin/app')
+    expect(h.getApps()[0]?.launchCommand).toBe('/usr/bin/app')
+  })
+
+  it('keeps an AppImage-shaped row installed when the version is not externally derivable', async () => {
+    // An AppImage stores no package name and lives under appSupport/appimages,
+    // off PATH, so `getExternalVersion` can never re-derive it. The resolving
+    // absolute launch command is the install evidence, so the stored version
+    // must be KEPT (the row stays "installed") rather than cleared.
+    const appimage = join(tmp, 'MyApp-1.2.3.AppImage')
+    await writeFile(appimage, '#!/bin/sh\n', { mode: 0o755 })
+    const app = trackedApp({
+      displayName: 'MyApp',
+      installedVersion: 'v1.2.3',
+      launchCommand: appimage,
+      packageName: null
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'MyApp.AppImage',
+      downloadUrl: 'https://example.com/MyApp.AppImage',
+      releaseDate: null
+    })
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+
+    const updated = await h.service.check(app)
+
+    expect(updated.installedVersion).toBe('v1.2.3')
+    expect(updated.isInstalled).toBe(true)
+    expect(h.getApps()[0]?.installedVersion).toBe('v1.2.3')
+    // The stored command still resolves, so no dpkg probe is made.
+    expect(h.findInstalledPackage).not.toHaveBeenCalled()
+  })
+})
+
+describe('AppService.launchApp', () => {
+  it('persists the corrected command when the installer re-derives one', async () => {
+    const app = trackedApp({ launchCommand: 'old-command', installType: InstallType.deb })
+    const h = makeService({ apps: [app] })
+    // The ladder confirms the stored command resolves (system evidence), so the
+    // install is verifiable even though the installer re-derives a fresher one.
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('old-command')
+    vi.mocked(h.installer.launchApp).mockResolvedValue('/usr/bin/new-command')
+
+    const updated = await h.service.launchApp(app)
+
+    expect(updated.launchCommand).toBe('/usr/bin/new-command')
+    expect(h.getApps()[0]?.launchCommand).toBe('/usr/bin/new-command')
+    expect(h.writeApps).toHaveBeenCalledTimes(1)
+  })
+
+  it('writes nothing when the effective command is null', async () => {
+    const app = trackedApp({ launchCommand: 'stored-command', installType: InstallType.binary })
+    const h = makeService({ apps: [app] })
+    // The ladder confirms the stored command resolves, verifying the install.
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('stored-command')
+    vi.mocked(h.installer.launchApp).mockResolvedValue(null)
+
+    const updated = await h.service.launchApp(app)
+
+    expect(updated).toBe(app)
+    expect(h.getApps()[0]?.launchCommand).toBe('stored-command')
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('writes nothing when the effective command equals the stored one', async () => {
+    const app = trackedApp({ launchCommand: 'same-command', installType: InstallType.deb })
+    const h = makeService({ apps: [app] })
+    // The ladder confirms the stored command resolves, verifying the install.
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('same-command')
+    vi.mocked(h.installer.launchApp).mockResolvedValue('same-command')
+
+    const updated = await h.service.launchApp(app)
+
+    expect(updated).toBe(app)
+    expect(h.getApps()[0]?.launchCommand).toBe('same-command')
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('detects the dpkg package when packageName is null and hands it to the installer', async () => {
+    // An app installed outside AutoPacX: no stored package name, so the
+    // installer's heal has nothing to resolve the launch command from.
+    const app = trackedApp({ packageName: null, launchCommand: null })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('hermes-desktop')
+    vi.mocked(h.installer.launchApp).mockResolvedValue('/opt/Hermes One/hermes-desktop')
+
+    const updated = await h.service.launchApp(app)
+
+    expect(h.findInstalledPackage).toHaveBeenCalledWith(app)
+    const passed = vi.mocked(h.installer.launchApp).mock.calls[0]?.[0]
+    expect(passed?.packageName).toBe('hermes-desktop')
+    expect(updated.packageName).toBe('hermes-desktop')
+    expect(updated.launchCommand).toBe('/opt/Hermes One/hermes-desktop')
+    expect(h.getApps()[0]?.packageName).toBe('hermes-desktop')
+    expect(h.getApps()[0]?.launchCommand).toBe('/opt/Hermes One/hermes-desktop')
+  })
+
+  it('does not consult findInstalledPackage when packageName is already set', async () => {
+    // The known package's launch command resolves (strong system evidence), so
+    // the install verifies without any dpkg probe: an app that already knows
+    // its package never pays for the probe — neither to verify it nor in the
+    // launch-heal path (the dpkg probe only runs for a blank stored name).
+    const app = trackedApp({
+      packageName: 'known-pkg',
+      launchCommand: 'stored',
+      installType: InstallType.deb
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('stored')
+    vi.mocked(h.installer.launchApp).mockResolvedValue('stored')
+
+    const updated = await h.service.launchApp(app)
+
+    expect(h.findInstalledPackage).not.toHaveBeenCalled()
+    expect(h.installer.launchApp).toHaveBeenCalledWith(app)
+    expect(updated).toBe(app)
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('leaves the app unchanged when no dpkg package is detected', async () => {
+    // The stored bare name resolves on PATH, so the launch is verifiable
+    // without any dpkg evidence.
+    const app = trackedApp({ packageName: null, launchCommand: 'stored' })
+    const h = makeService({ apps: [app] })
+    // The ladder resolves the stored bare name (system evidence), so the launch
+    // is verifiable without any dpkg package evidence.
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('stored')
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+    vi.mocked(h.installer.launchApp).mockResolvedValue('stored')
+
+    const updated = await h.service.launchApp(app)
+
+    expect(updated).toBe(app)
+    expect(h.installer.launchApp).toHaveBeenCalledWith(app)
+    expect(h.getApps()[0]?.packageName).toBeNull()
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('persists the cleared install state and still throws when no install is verifiable', async () => {
+    // Stale tracked state (a spacedrive/sigma/usearch-shaped row): the stored
+    // command does not resolve, dpkg reports nothing, no install type is
+    // recorded — and the installer is never asked to launch. The Launch attempt
+    // self-corrects the row: the cleared state is persisted before the error.
+    const app = trackedApp({
+      displayName: 'Spacedrive',
+      installedVersion: '15.2.0-1',
+      installType: InstallType.deb,
+      launchCommand: '/opt/spacedrive/spacedrive',
+      packageName: 'spacedrive'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue(null)
+    vi.mocked(h.isExecutableOnPath).mockResolvedValue(false)
+
+    await expect(h.service.launchApp(app)).rejects.toThrow('Spacedrive is not installed')
+
+    expect(h.installer.launchApp).not.toHaveBeenCalled()
+    const stored = h.getApps()[0]
+    expect(stored?.installedVersion).toBeNull()
+    expect(stored?.installType).toBeNull()
+    expect(stored?.launchCommand).toBeNull()
+    expect(stored?.packageName).toBeNull()
+    expect(stored?.lastChecked).toBeInstanceOf(Date)
+    expect(h.writeApps).toHaveBeenCalledTimes(1)
+  })
+
+  it('rethrows the original error when a verifiable app fails to launch', async () => {
+    // The dpkg package is installed (verifiable) but the launch itself fails;
+    // the original failure must survive, not the not-installed message.
+    const app = trackedApp({ launchCommand: 'copyclip', packageName: 'copyclip' })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('copyclip')
+    vi.mocked(h.installer.launchApp).mockRejectedValue(new Error('spawn EACCES'))
+
+    await expect(h.service.launchApp(app)).rejects.toThrow('spawn EACCES')
+  })
+})
+
+describe('AppService.uninstallApp', () => {
+  it('uninstalls through the installer and clears the tracked state', async () => {
+    const app = trackedApp({
+      installedVersion: 'v1.0.0',
+      installType: InstallType.deb,
+      launchCommand: '/usr/bin/app',
+      packageName: 'app'
+    })
+    const h = makeService({ apps: [app] })
+    // The known package resolves its launch command (system evidence), so the
+    // install verifies without re-detecting the package via dpkg.
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('/usr/bin/app')
+
+    await h.service.uninstallApp(app)
+
+    expect(h.installer.uninstallPackage).toHaveBeenCalledTimes(1)
+    const passed = vi.mocked(h.installer.uninstallPackage).mock.calls[0]?.[0]
+    expect(passed).toBeInstanceOf(TrackedApp)
+    expect(passed?.packageName).toBe('app')
+
+    const stored = h.getApps()[0]
+    expect(stored?.installedVersion).toBeNull()
+    expect(stored?.installType).toBeNull()
+    expect(stored?.launchCommand).toBeNull()
+    expect(stored?.packageName).toBeNull()
+    expect(stored?.lastChecked).toBeInstanceOf(Date)
+  })
+
+  it('delegates a detected dpkg package with a null install type and clears state', async () => {
+    // A CopyClip-shaped row: the OS package is installed but AutoPacX never
+    // recorded an install type, so the uninstall must reach the package
+    // manager as a deb removal of the detected package.
+    const app = trackedApp({ packageName: null, installType: null, launchCommand: null })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('copyclip')
+
+    await h.service.uninstallApp(app)
+
+    const passed = vi.mocked(h.installer.uninstallPackage).mock.calls[0]?.[0]
+    expect(passed?.packageName).toBe('copyclip')
+    expect(passed?.installType).toBe(InstallType.deb)
+
+    const stored = h.getApps()[0]
+    expect(stored?.packageName).toBeNull()
+    expect(stored?.installType).toBeNull()
+    expect(stored?.installedVersion).toBeNull()
+    expect(stored?.launchCommand).toBeNull()
+    expect(stored?.lastChecked).toBeInstanceOf(Date)
+  })
+
+  it('persists the cleared state and still throws when no install is verifiable', async () => {
+    const app = trackedApp({
+      displayName: 'USearch',
+      installedVersion: '2.0.0',
+      launchCommand: '/opt/usearch/usearch',
+      packageName: null,
+      installType: null
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+
+    await expect(h.service.uninstallApp(app)).rejects.toThrow('USearch is not installed')
+    expect(h.installer.uninstallPackage).not.toHaveBeenCalled()
+    // The attempt self-corrects the row before erroring.
+    const stored = h.getApps()[0]
+    expect(stored?.installedVersion).toBeNull()
+    expect(stored?.launchCommand).toBeNull()
+    expect(stored?.packageName).toBeNull()
+    expect(stored?.lastChecked).toBeInstanceOf(Date)
+    expect(h.writeApps).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('AppService.reconcileInstallState', () => {
+  it('clears a stale row and leaves a genuinely installed one alone', async () => {
+    const stale = trackedApp({
+      id: 1,
+      displayName: 'Stale',
+      installedVersion: '15.2.0-1',
+      installType: InstallType.deb,
+      launchCommand: '/opt/stale/stale',
+      packageName: 'stale'
+    })
+    const installed = trackedApp({
+      id: 2,
+      displayName: 'Good',
+      installedVersion: '1.0.0',
+      installType: InstallType.deb,
+      launchCommand: 'good',
+      packageName: 'good-pkg'
+    })
+    const h = makeService({ apps: [stale, installed] })
+    // Local evidence: the ladder resolves the installed row only, and dpkg
+    // reports nothing for either.
+    vi.mocked(h.resolveLaunchCommand).mockImplementation(async (app) =>
+      app.id === 2 ? 'good' : null
+    )
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+
+    await h.service.reconcileInstallState()
+
+    const stored = h.getApps()
+    const staleStored = stored.find((app) => app.id === 1)
+    expect(staleStored?.installedVersion).toBeNull()
+    expect(staleStored?.installType).toBeNull()
+    expect(staleStored?.launchCommand).toBeNull()
+    expect(staleStored?.packageName).toBeNull()
+    expect(staleStored?.lastChecked).toBeInstanceOf(Date)
+
+    const goodStored = stored.find((app) => app.id === 2)
+    expect(goodStored?.installedVersion).toBe('1.0.0')
+    expect(goodStored?.installType).toBe(InstallType.deb)
+    expect(goodStored?.launchCommand).toBe('good')
+    expect(goodStored?.packageName).toBe('good-pkg')
+  })
+
+  it('uses local evidence only (no network)', async () => {
+    const stale = trackedApp({
+      id: 1,
+      installedVersion: '9.9.9',
+      launchCommand: '/opt/gone/gone'
+    })
+    const h = makeService({ apps: [stale] })
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+
+    await h.service.reconcileInstallState()
+
+    expect(h.github.getLatestRelease).not.toHaveBeenCalled()
+    expect(h.github.getLatestReleaseWithPackageInfo).not.toHaveBeenCalled()
+    expect(h.github.getGithubReleaseAssets).not.toHaveBeenCalled()
+    expect(h.github.searchRepositories).not.toHaveBeenCalled()
+    expect(h.getApps()[0]?.installedVersion).toBeNull()
   })
 })
 

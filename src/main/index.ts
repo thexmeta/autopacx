@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { app, BrowserWindow, safeStorage } from 'electron'
 import { APP_DISPLAY_NAME } from '@core/index'
 import { registerIpcHandlers, type IpcRegistrationDeps } from './ipc'
+import { createAppService } from './ipc-handlers'
 import { applySecurityPolicy } from './security'
 import { JsonStore } from './store/json-store'
 import { migrateFromFlutter, resolveFlutterAppSupportDir } from './store/migrate'
@@ -166,6 +167,16 @@ void app.whenReady().then(async () => {
   }
 
   createWindow(deps)
+
+  // Reconcile every tracked app's install state against LOCAL evidence only
+  // (dpkg/which — no network), once per launch, so a stale "installed" row
+  // self-corrects without a manual Check. Fire-and-forget and guarded: a probe
+  // failure can never block startup.
+  void createAppService(deps)
+    .reconcileInstallState()
+    .catch((error) => {
+      console.error('Failed to reconcile install state at startup:', error)
+    })
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

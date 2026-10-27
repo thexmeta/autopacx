@@ -32,6 +32,37 @@ function probeApp(): TrackedApp {
 }
 
 /**
+ * An app whose three identity guesses are all distinct, so the probe order is
+ * observable: ['pkg-y', 'cmd-z', 'repo-x'].
+ */
+function identityApp(): TrackedApp {
+  return new TrackedApp({
+    repoOwner: 'owner',
+    repoName: 'repo-x',
+    displayName: 'Identity',
+    launchCommand: 'cmd-z',
+    packageName: 'pkg-y',
+    createdAt: new Date(2026, 0, 1)
+  })
+}
+
+/**
+ * A ripgrep-all-shaped app: the repo name carries an `-all` suffix and the
+ * launch binary is `rga`. The old guesser stripped the suffix to `ripgrep`,
+ * which matched the UNRELATED ripgrep package.
+ */
+function ripgrepAllApp(): TrackedApp {
+  return new TrackedApp({
+    repoOwner: 'phiresky',
+    repoName: 'ripgrep-all',
+    displayName: 'ripgrep-all',
+    launchCommand: 'rga',
+    packageName: null,
+    createdAt: new Date(2026, 0, 1)
+  })
+}
+
+/**
  * Installs a runner that answers only the commands the version probe issues:
  * `which` always resolves to `scriptPath`, `dpkg-query` never matches, and the
  * owning-package lookups return `dpkgS` / `rpm` verbatim.
@@ -298,6 +329,140 @@ describe('ExternalAppChecker.isExecutableOnPath', () => {
   it('false when which succeeds but prints no path', async () => {
     const checker = new ExternalAppChecker({ processRunner: async () => result(0, '') })
     expect(await checker.isExecutableOnPath('mq')).toBe(false)
+  })
+})
+
+describe('ExternalAppChecker.findInstalledPackage', () => {
+  // `identityApp()` yields these identity guesses in order:
+  //   ['pkg-y', 'cmd-z', 'repo-x']
+  it('returns the first identity guess dpkg-query reports as installed', async () => {
+    // Only a later guess resolves; the earlier ones must be skipped.
+    const runner: ProcessRunner = async (executable, args) => {
+      if (executable === 'dpkg-query' && args.length === 3 && args[2] === 'cmd-z') {
+        return result(0, '2.0.3')
+      }
+      return result(1)
+    }
+    const checker = new ExternalAppChecker({ processRunner: runner })
+
+    expect(await checker.findInstalledPackage(identityApp())).toBe('cmd-z')
+  })
+
+  it('returns the earliest installed identity guess when several match', async () => {
+    const runner: ProcessRunner = async (executable, args) => {
+      if (executable === 'dpkg-query' && (args[2] === 'pkg-y' || args[2] === 'cmd-z')) {
+        return result(0, '1.0.0')
+      }
+      return result(1)
+    }
+    const checker = new ExternalAppChecker({ processRunner: runner })
+
+    expect(await checker.findInstalledPackage(identityApp())).toBe('pkg-y')
+  })
+
+  it('never probes a suffix-stripped guess (ripgrep-all is not ripgrep)', async () => {
+    const probed: string[] = []
+    const runner: ProcessRunner = async (executable, args) => {
+      if (executable === 'dpkg-query' && args.length === 3) {
+        probed.push(args[2] ?? '')
+        // The unrelated ripgrep package IS installed.
+        if (args[2] === 'ripgrep') return result(0, '14.1.0')
+        return result(1)
+      }
+      return result(1)
+    }
+    const checker = new ExternalAppChecker({ processRunner: runner })
+
+    expect(await checker.findInstalledPackage(ripgrepAllApp())).toBeNull()
+    expect(probed).not.toContain('ripgrep')
+  })
+
+  it('probes each guess with the exact query version detection uses', async () => {
+    const calls: Array<{ exe: string; args: readonly string[] }> = []
+    const runner: ProcessRunner = async (executable, args) => {
+      calls.push({ exe: executable, args })
+      return result(1)
+    }
+    const checker = new ExternalAppChecker({ processRunner: runner })
+
+    await checker.findInstalledPackage(probeApp())
+
+    expect(calls[0]).toEqual({
+      exe: 'dpkg-query',
+      args: ['-W', '--showformat=${Version}', 'linsticky']
+    })
+  })
+
+  it('returns null when no guess matches', async () => {
+    const checker = new ExternalAppChecker({ processRunner: async () => result(1) })
+
+    expect(await checker.findInstalledPackage(probeApp())).toBeNull()
+  })
+
+  it('returns null on a runner error', async () => {
+    const checker = new ExternalAppChecker({
+      processRunner: async () => {
+        throw new Error('dpkg-query exploded')
+      }
+    })
+
+    expect(await checker.findInstalledPackage(probeApp())).toBeNull()
+  })
+})
+
+describe('ExternalAppChecker identity-only attribution', () => {
+  it('never attributes the unrelated ripgrep version to ripgrep-all', async () => {
+    const probed: string[] = []
+    const runner: ProcessRunner = async (executable, args) => {
+      if (executable === 'which') return result(1)
+      if (executable === 'dpkg-query' && args.length === 3) {
+        probed.push(args[2] ?? '')
+        // The unrelated ripgrep package IS installed.
+        if (args[2] === 'ripgrep') return result(0, '14.1.0')
+        return result(1)
+      }
+      return result(1)
+    }
+    const checker = new ExternalAppChecker({ processRunner: runner })
+
+    expect(await checker.getExternalVersion(ripgrepAllApp())).toBeNull()
+    expect(probed).not.toContain('ripgrep')
+  })
+
+  it('does not fall back to the dpkg wildcard for an app', async () => {
+    const calls: Array<readonly string[]> = []
+    const runner: ProcessRunner = async (executable, args) => {
+      calls.push(args)
+      // A wildcard row for `myapp` would match an unrelated `myapp-extra`.
+      if (executable === 'dpkg-query' && args[0] === '-W' && args[2] === '*myapp*') {
+        return result(0, 'myapp-extra|9.9.9\n')
+      }
+      return result(1)
+    }
+    const checker = new ExternalAppChecker({ processRunner: runner })
+    const app = new TrackedApp({
+      repoOwner: 'o',
+      repoName: 'myapp',
+      displayName: 'MyApp',
+      launchCommand: 'myapp',
+      packageName: 'myapp',
+      createdAt: new Date(2026, 0, 1)
+    })
+
+    expect(await checker.getExternalVersion(app)).toBeNull()
+    expect(calls.some((args) => args[2] === '*myapp*')).toBe(false)
+  })
+
+  it('still reads the version of a genuinely installed identity package', async () => {
+    const runner: ProcessRunner = async (executable, args) => {
+      if (executable === 'dpkg-query' && args.length === 3 && args[2] === 'pkg-y') {
+        return result(0, '3.4.5')
+      }
+      return result(1)
+    }
+    const checker = new ExternalAppChecker({ processRunner: runner })
+
+    expect(await checker.getExternalVersion(identityApp())).toBe('3.4.5')
   })
 })
 

@@ -93,7 +93,15 @@ export interface InstallerLike {
   ): Promise<InstallResult>
   uninstallPackage(app: TrackedApp): Promise<void>
   uninstallDebPackage(pkg: TrackedDebPackage): Promise<void>
-  launchApp(app: TrackedApp): Promise<void>
+  launchApp(app: TrackedApp): Promise<string | null>
+  /**
+   * Resolves the command that actually launches `app` — the single
+   * deterministic ladder (stored command, package `.desktop` Exec, package
+   * payload, PATH) shared by the launch path and the install gate — or null
+   * when nothing on this system can run it. Optional so existing
+   * `InstallerLike` stubs need no change; production wiring always supplies it.
+   */
+  resolveLaunchCommand?(app: TrackedApp): Promise<string | null>
   launchDebPackage(pkg: TrackedDebPackage): Promise<void>
 }
 
@@ -106,6 +114,18 @@ export interface DatabaseLike {
 export interface ExternalCheckerLike {
   getExternalVersion(app: TrackedApp): Promise<string | null>
   getExternalDebVersion(pkg: TrackedDebPackage): Promise<string | null>
+  /**
+   * Returns the name of the installed dpkg package that owns `app`, or null
+   * when none is detected. Optional so existing stubs need no change;
+   * production wiring always supplies it. Callers derive the package's launch
+   * command from the returned name.
+   */
+  findInstalledPackage?(app: TrackedApp): Promise<string | null>
+  /**
+   * Whether `name` resolves to an executable on PATH. Optional; used to decide
+   * whether a stored launch command still resolves before re-deriving it.
+   */
+  isExecutableOnPath?(name: string): Promise<boolean>
 }
 
 /** The persistence surface the tracked-item repository needs. */

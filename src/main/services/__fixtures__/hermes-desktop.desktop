@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Hermes One
+Exec="/opt/Hermes One/hermes-desktop" %U
+Terminal=false
+Type=Application
+Icon=hermes-desktop
+StartupWMClass=Hermes One
+Comment=Hermes One is a native desktop app for installing, configuring, and chatting with Hermes Agent — a self-improving AI assistant with tool use, multi-platform messaging, and a closed learning loop.
+Categories=Utility;

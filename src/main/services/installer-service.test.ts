@@ -17,7 +17,7 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { Readable } from 'node:stream'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { InstallType } from '@core/models/install-type'
 import { TrackedApp } from '@core/models/tracked-app'
 import { TrackedDebPackage } from '@core/models/tracked-deb-package'
@@ -27,7 +27,8 @@ import type {
   DetachedProcess,
   DetachedSpawner,
   DownloadHttpClient,
-  DownloadStreamedResponse
+  DownloadStreamedResponse,
+  LaunchEnvironment
 } from './installer-service'
 
 /**
@@ -1040,49 +1041,225 @@ describe('InstallerService privileged install path', () => {
   })
 })
 
-describe('InstallerService.chooseLaunchCommand', () => {
-  it('prefers the desktop entry when a package ships several binaries', () => {
+describe('InstallerService payload resolution (unified ladder)', () => {
+  /**
+   * An app whose owning package is `pkg` and which stores no launch command, so
+   * `resolveLaunchCommand` exercises the package-payload ladder (the SAME
+   * X_OK-verified primitive the install gate uses).
+   */
+  function pkgApp(
+    overrides: {
+      readonly repoName?: string
+      readonly displayName?: string
+      readonly packageName?: string | null
+      readonly launchCommand?: string | null
+    } = {}
+  ): TrackedApp {
+    return new TrackedApp({
+      repoOwner: 'owner',
+      repoName: overrides.repoName ?? 'pkg',
+      displayName: overrides.displayName ?? 'Pkg',
+      packageName: overrides.packageName ?? 'pkg',
+      launchCommand: overrides.launchCommand ?? null,
+      createdAt: new Date('2026-01-01T00:00:00Z')
+    })
+  }
+
+  /**
+   * A service whose package payload, execute bit and PATH are all injected, so
+   * the ladder is driven from captured data with no filesystem or PATH
+   * dependency (and no guarded temp-dir cleanup).
+   */
+  function payloadService(options: {
+    readonly files: readonly string[]
+    readonly desktopExec?: ReadonlyMap<string, string>
+    readonly executables?: readonly string[]
+    readonly onPath?: Readonly<Record<string, string>>
+    readonly packageName?: string
+  }): InstallerService {
+    const executables = new Set(options.executables ?? [])
+    const desktopExec = options.desktopExec ?? new Map<string, string>()
+    const packageName = options.packageName ?? 'pkg'
+    return new InstallerService({
+      launchEnvironment: {
+        packageFileList: async (name) => (name === packageName ? [...options.files] : []),
+        desktopExec: async (file) => desktopExec.get(file) ?? null,
+        isExecutable: async (candidate) => executables.has(candidate),
+        which: async (name) => options.onPath?.[name] ?? null
+      }
+    })
+  }
+
+  it('prefers the desktop entry when a package ships several binaries', async () => {
     const files = [
       '/usr/bin/fluxdown-agent',
       '/usr/bin/fluxdown-desktop',
       '/usr/share/applications/com.fluxdown.app.desktop'
     ]
-    expect(
-      InstallerService.chooseLaunchCommand(
-        files,
-        new Map([['/usr/share/applications/com.fluxdown.app.desktop', 'fluxdown-desktop %U']])
-      )
-    ).toBe('/usr/bin/fluxdown-desktop')
+    const service = payloadService({
+      files,
+      desktopExec: new Map([
+        ['/usr/share/applications/com.fluxdown.app.desktop', 'fluxdown-desktop %U']
+      ]),
+      executables: ['/usr/bin/fluxdown-agent', '/usr/bin/fluxdown-desktop']
+    })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBe('/usr/bin/fluxdown-desktop')
   })
 
-  it('uses the only binary when the package name is not the executable', () => {
-    expect(
-      InstallerService.chooseLaunchCommand(
-        ['/usr/bin/mq', '/usr/share/doc/mq-run/README.md'],
-        new Map()
-      )
-    ).toBe('/usr/bin/mq')
+  it('uses the only binary when the package name is not the executable', async () => {
+    const service = payloadService({
+      files: ['/usr/bin/mq', '/usr/share/doc/mq-run/README.md'],
+      executables: ['/usr/bin/mq']
+    })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBe('/usr/bin/mq')
   })
 
-  it('refuses to guess between several binaries', () => {
-    expect(
-      InstallerService.chooseLaunchCommand(['/usr/bin/agent', '/usr/bin/desktop'], new Map())
-    ).toBeNull()
+  it('refuses to guess between several binaries', async () => {
+    const service = payloadService({
+      files: ['/usr/bin/agent', '/usr/bin/desktop'],
+      executables: ['/usr/bin/agent', '/usr/bin/desktop']
+    })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBeNull()
   })
 
-  it('ignores a desktop entry that names no shipped binary', () => {
-    expect(
-      InstallerService.chooseLaunchCommand(
-        ['/usr/bin/agent', '/usr/bin/desktop', '/usr/share/applications/x.desktop'],
-        new Map([['/usr/share/applications/x.desktop', 'not-shipped %U']])
-      )
-    ).toBeNull()
+  it('ignores a desktop entry that names no shipped binary', async () => {
+    const service = payloadService({
+      files: ['/usr/bin/agent', '/usr/bin/desktop', '/usr/share/applications/x.desktop'],
+      desktopExec: new Map([['/usr/share/applications/x.desktop', 'not-shipped %U']]),
+      executables: ['/usr/bin/agent', '/usr/bin/desktop']
+    })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBeNull()
   })
 
-  it('does not treat a bare bin directory as a binary', () => {
-    expect(
-      InstallerService.chooseLaunchCommand(['/usr/bin/', '/usr/share/doc/x/README'], new Map())
-    ).toBeNull()
+  it('does not treat a bare bin directory as a binary', async () => {
+    const service = payloadService({ files: ['/usr/bin/', '/usr/share/doc/x/README'] })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBeNull()
+  })
+
+  it('returns the absolute Exec path when it is quoted with a space and the package ships it', async () => {
+    const files = [
+      '/opt/Cherry Studio',
+      '/opt/Cherry Studio/CherryStudio',
+      '/opt/Cherry Studio/resources',
+      '/usr/share/applications/cherrystudio.desktop'
+    ]
+    const service = payloadService({
+      files,
+      desktopExec: new Map([
+        ['/usr/share/applications/cherrystudio.desktop', '"/opt/Cherry Studio/CherryStudio" %U']
+      ]),
+      executables: ['/opt/Cherry Studio/CherryStudio']
+    })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBe('/opt/Cherry Studio/CherryStudio')
+  })
+
+  it('returns the single executable shipped under /opt when the package has no desktop entry', async () => {
+    const binary = '/opt/Android Messages/AndroidMessages'
+    const service = payloadService({ files: [binary], executables: [binary] })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBe(binary)
+  })
+
+  it('refuses to guess between several /opt executables that match no package name', async () => {
+    const service = payloadService({
+      files: ['/opt/App/alpha', '/opt/App/beta'],
+      executables: ['/opt/App/alpha', '/opt/App/beta']
+    })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBeNull()
+  })
+
+  it('chooses the /opt executable whose name matches the package name', async () => {
+    const alpha = '/opt/App/alpha'
+    const mytool = '/opt/App/mytool'
+    const service = payloadService({
+      files: [alpha, mytool],
+      executables: [alpha, mytool],
+      packageName: 'mytool'
+    })
+    await expect(
+      service.resolveLaunchCommand(pkgApp({ packageName: 'mytool' }))
+    ).resolves.toBe(mytool)
+
+    // The match ignores case and separators: `my-tool` still finds `MyTool`.
+    const myTool = '/opt/App/MyTool'
+    const separated = payloadService({
+      files: [alpha, myTool],
+      executables: [alpha, myTool],
+      packageName: 'my-tool'
+    })
+    await expect(
+      separated.resolveLaunchCommand(pkgApp({ packageName: 'my-tool' }))
+    ).resolves.toBe(myTool)
+  })
+
+  it('ignores shared libraries, chrome-sandbox and bundle helpers under /opt', async () => {
+    const files = [
+      '/opt/App/libffmpeg.so',
+      '/opt/App/chrome-sandbox',
+      '/opt/App/chrome_crashpad_handler',
+      '/opt/App/resources/app.asar',
+      '/opt/App/MyApp'
+    ]
+    const service = payloadService({
+      files,
+      executables: files
+    })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBe('/opt/App/MyApp')
+  })
+
+  it('does not treat a bare /opt directory as a binary', async () => {
+    const service = payloadService({ files: ['/opt/App/', '/usr/share/doc/x/README'] })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBeNull()
+  })
+
+  it('does not let a directory entry named like the app collide with the real file', async () => {
+    // `dpkg -L` lists a directory WITHOUT a trailing slash, so `/opt/App` looks
+    // like a candidate too. The real execute-bit check rejects a directory, so
+    // only the real file is chosen.
+    const service = payloadService({
+      files: ['/opt/App', '/opt/App/App'],
+      executables: ['/opt/App/App'],
+      packageName: 'app'
+    })
+    await expect(service.resolveLaunchCommand(pkgApp({ packageName: 'app' }))).resolves.toBe(
+      '/opt/App/App'
+    )
+  })
+
+  it('never returns a launcher wrapper named by a bare .desktop Exec', async () => {
+    // `Exec=env FOO=bar realapp %U` parses to the bare token `env`; the ladder
+    // must not resolve that wrapper from PATH — it resolves the real payload.
+    const service = payloadService({
+      files: ['/usr/bin/realapp', '/usr/share/applications/realapp.desktop'],
+      desktopExec: new Map([
+        ['/usr/share/applications/realapp.desktop', 'env FOO=bar realapp %U']
+      ]),
+      executables: ['/usr/bin/realapp'],
+      onPath: { env: '/usr/bin/env' }
+    })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBe('/usr/bin/realapp')
+  })
+
+  it('preserves a literal %% in a .desktop Exec instead of dropping it', async () => {
+    // `my%%app` is the escape for the literal token `my%app`; the payload's
+    // `my%app` must win over the shorter `my` that a dropped `%%` would match.
+    const service = payloadService({
+      files: ['/usr/bin/my', '/usr/bin/my%app', '/usr/share/applications/d.desktop'],
+      desktopExec: new Map([['/usr/share/applications/d.desktop', 'my%%app %U']]),
+      executables: ['/usr/bin/my', '/usr/bin/my%app']
+    })
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBe('/usr/bin/my%app')
+  })
+
+  it('skips a shipped-but-not-executable payload entry (the waveterm class)', async () => {
+    // The package ships `/opt/Wave/waveterm`, but it carries no execute bit, so
+    // no rung may return it — not even the install gate.
+    const service = payloadService({
+      files: ['/opt/Wave/waveterm'],
+      executables: []
+    })
+    await expect(
+      service.resolveLaunchCommand(pkgApp({ repoName: 'waveterm', packageName: 'waveterm' }))
+    ).resolves.toBeNull()
   })
 })
 
@@ -1129,13 +1306,221 @@ describe('InstallerService deb launch command', () => {
   }, 20_000)
 })
 
+/** The captured real system facts for a package, plus a simulated FS and PATH. */
+const FIXTURE_DIR = new URL('./__fixtures__/', import.meta.url)
+
+async function readFixture(name: string): Promise<string> {
+  return readFile(new URL(name, FIXTURE_DIR), 'utf8')
+}
+
+/**
+ * A {@link LaunchEnvironment} backed by the captured REAL `dpkg -L` listing and
+ * `.desktop` file for one package, with a simulated filesystem so the execute
+ * bit and PATH are deterministic on any machine.
+ */
+function fixtureEnvironment(options: {
+  readonly packageName: string
+  readonly desktopFile: string
+  readonly executables: readonly string[]
+  readonly onPath?: Readonly<Record<string, string>>
+}): LaunchEnvironment {
+  const executables = new Set(options.executables)
+  return {
+    async packageFileList(packageName) {
+      if (packageName !== options.packageName) return []
+      const text = await readFixture(`${packageName}.dpkg-L.txt`)
+      return text
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+    },
+    async desktopExec(desktopFile) {
+      if (basename(desktopFile) !== options.desktopFile) return null
+      const text = await readFixture(options.desktopFile)
+      for (const line of text.split('\n')) {
+        if (line.startsWith('Exec=')) return line.slice('Exec='.length)
+      }
+      return null
+    },
+    async isExecutable(candidate) {
+      return executables.has(candidate)
+    },
+    async which(name) {
+      return options.onPath?.[name] ?? null
+    }
+  }
+}
+
+/** A {@link LaunchEnvironment} with nothing installed except the `onPath` names. */
+function pathEnvironment(onPath: Readonly<Record<string, string>>): LaunchEnvironment {
+  return {
+    packageFileList: async () => [],
+    desktopExec: async () => null,
+    isExecutable: async () => false,
+    which: async (name) => onPath[name] ?? null
+  }
+}
+
+describe('InstallerService.resolveLaunchCommand ladder (captured real data)', () => {
+  function ladderApp(overrides: {
+    repoName: string
+    displayName: string
+    packageName?: string | null
+    launchCommand?: string | null
+  }): TrackedApp {
+    return new TrackedApp({
+      repoOwner: 'owner',
+      repoName: overrides.repoName,
+      displayName: overrides.displayName,
+      packageName: overrides.packageName ?? null,
+      launchCommand: overrides.launchCommand ?? null,
+      createdAt: new Date('2026-01-01T00:00:00Z')
+    })
+  }
+
+  it('resolves cherrystudio from the real payload + the quoted, spaced .desktop Exec', async () => {
+    const service = new InstallerService({
+      launchEnvironment: fixtureEnvironment({
+        packageName: 'cherrystudio',
+        desktopFile: 'CherryStudio.desktop',
+        executables: ['/opt/Cherry Studio/CherryStudio']
+      })
+    })
+    const app = ladderApp({
+      repoName: 'cherry-studio',
+      displayName: 'Cherry Studio',
+      packageName: 'cherrystudio'
+    })
+
+    await expect(service.resolveLaunchCommand(app)).resolves.toBe(
+      '/opt/Cherry Studio/CherryStudio'
+    )
+  })
+
+  it('resolves hermes-desktop with a NULL launchCommand from the real payload + Exec', async () => {
+    const service = new InstallerService({
+      launchEnvironment: fixtureEnvironment({
+        packageName: 'hermes-desktop',
+        desktopFile: 'hermes-desktop.desktop',
+        executables: ['/opt/Hermes One/hermes-desktop']
+      })
+    })
+    const app = ladderApp({
+      repoName: 'hermes-desktop',
+      displayName: 'Hermes One',
+      packageName: 'hermes-desktop',
+      launchCommand: null
+    })
+
+    await expect(service.resolveLaunchCommand(app)).resolves.toBe('/opt/Hermes One/hermes-desktop')
+  })
+
+  it('resolves tolaria (bare .desktop Exec) to the executable the payload ships', async () => {
+    const service = new InstallerService({
+      launchEnvironment: fixtureEnvironment({
+        packageName: 'tolaria',
+        desktopFile: 'Tolaria.desktop',
+        executables: ['/usr/bin/tolaria']
+      })
+    })
+    const app = ladderApp({
+      repoName: 'tolaria',
+      displayName: 'Tolaria',
+      packageName: 'tolaria',
+      launchCommand: null
+    })
+
+    await expect(service.resolveLaunchCommand(app)).resolves.toBe('/usr/bin/tolaria')
+  })
+
+  it('rejects a non-executable absolute candidate and falls through (the waveterm case)', async () => {
+    const service = new InstallerService({
+      launchEnvironment: fixtureEnvironment({
+        packageName: 'hermes-desktop',
+        desktopFile: 'hermes-desktop.desktop',
+        // The Exec path is shipped but carries no execute bit.
+        executables: []
+      })
+    })
+    const app = ladderApp({
+      repoName: 'hermes-desktop',
+      displayName: 'Hermes One',
+      packageName: 'hermes-desktop'
+    })
+
+    await expect(service.resolveLaunchCommand(app)).resolves.toBeNull()
+  })
+
+  it('rejects a stale absolute launchCommand that no longer exists', async () => {
+    const service = new InstallerService({
+      launchEnvironment: fixtureEnvironment({
+        packageName: 'hermes-desktop',
+        desktopFile: 'hermes-desktop.desktop',
+        executables: ['/opt/Hermes One/hermes-desktop']
+      })
+    })
+    const app = ladderApp({
+      repoName: 'hermes-desktop',
+      displayName: 'Hermes One',
+      packageName: 'hermes-desktop',
+      launchCommand: '/usr/local/bin/opencode'
+    })
+
+    await expect(service.resolveLaunchCommand(app)).resolves.toBe('/opt/Hermes One/hermes-desktop')
+  })
+
+  it('resolves a bare name through the which step', async () => {
+    const service = new InstallerService({
+      launchEnvironment: pathEnvironment({ tolaria: '/usr/bin/tolaria' })
+    })
+    const app = ladderApp({ repoName: 'tolaria', displayName: 'Tolaria' })
+
+    await expect(service.resolveLaunchCommand(app)).resolves.toBe('tolaria')
+  })
+
+  it('rejects a real file without the execute bit via access(X_OK)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'autopacx-xok-'))
+    try {
+      const noexec = join(dir, 'noexec')
+      await writeFile(noexec, '#!/bin/sh\n')
+      await chmod(noexec, 0o644)
+      const executable = join(dir, 'exec')
+      await writeFile(executable, '#!/bin/sh\n')
+      await chmod(executable, 0o755)
+
+      const service = new InstallerService()
+      const blocked = ladderApp({ repoName: 'mytool', displayName: 'My Tool', launchCommand: noexec })
+      const allowed = ladderApp({
+        repoName: 'mytool',
+        displayName: 'My Tool',
+        launchCommand: executable
+      })
+
+      await expect(service.resolveLaunchCommand(blocked)).resolves.toBeNull()
+      await expect(service.resolveLaunchCommand(allowed)).resolves.toBe(executable)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+/** A fake detached child plus the hooks a test uses to drive its lifecycle. */
+interface FakeChild {
+  readonly child: DetachedProcess
+  /** Feeds a stderr chunk to the listener `startDetached` registered. */
+  pushStderr(chunk: string): void
+  /** Emits the child's `exit` event with `code`. */
+  emitExit(code: number | null): void
+}
+
 describe('InstallerService detached launch', () => {
   let tmp: string
   let appData: string
   let calls: Array<{ executable: string; args: string[]; options: { detached: boolean } }>
   let unref: () => void
-  let stdoutOn: ReturnType<typeof vi.fn>
-  let stderrOn: ReturnType<typeof vi.fn>
+  let stdoutOn: Mock<(event: string, listener: (chunk: Buffer | string) => void) => void>
+  let stderrOn: Mock<(event: string, listener: (chunk: Buffer | string) => void) => void>
+  let lastChild: FakeChild | null
 
   beforeEach(async () => {
     tmp = await mkdtemp(join(tmpdir(), 'autopacx-detach-test-'))
@@ -1143,31 +1528,98 @@ describe('InstallerService detached launch', () => {
     await mkdir(appData)
     calls = []
     unref = vi.fn<() => void>()
-    stdoutOn = vi.fn()
-    stderrOn = vi.fn()
+    stdoutOn = vi.fn<(event: string, listener: (chunk: Buffer | string) => void) => void>()
+    stderrOn = vi.fn<(event: string, listener: (chunk: Buffer | string) => void) => void>()
+    lastChild = null
   })
 
   afterEach(async () => {
     await rm(tmp, { recursive: true, force: true })
   })
 
-  function buildService(): InstallerService {
-    const spawnDetached: DetachedSpawner = (executable, args, options) => {
-      calls.push({ executable, args: [...args], options })
-      const stream = { on: stdoutOn } as unknown as NodeJS.ReadableStream
-      const errStream = { on: stderrOn } as unknown as NodeJS.ReadableStream
-      const child: DetachedProcess = { stdout: stream, stderr: errStream, unref }
-      return child
+  /**
+   * Builds a fake detached child that emits `spawn` or `error` asynchronously,
+   * captures the `data` listener registered on its stderr (so a test can feed
+   * output) and lets a test fire the `exit` event.
+   */
+  function makeChild(emit: 'spawn' | 'error'): FakeChild {
+    const stderrListeners: Array<(chunk: Buffer | string) => void> = []
+    const stream = { on: stdoutOn } as unknown as NodeJS.ReadableStream
+    const errStream = {
+      on: (event: string, listener: (chunk: Buffer | string) => void) => {
+        stderrOn(event, listener)
+        stderrListeners.push(listener)
+        return errStream
+      }
+    } as unknown as NodeJS.ReadableStream
+    const listeners = new Map<string, (arg?: unknown) => void>()
+    const child = {
+      stdout: stream,
+      stderr: errStream,
+      unref,
+      once(event: string, listener: (arg?: unknown) => void) {
+        listeners.set(event, listener)
+        return child
+      }
+    } as unknown as DetachedProcess
+    // Real spawn emits 'spawn' on success or 'error' (e.g. ENOENT) asynchronously.
+    setImmediate(() => {
+      if (emit === 'error') {
+        listeners.get('error')?.(new Error('spawn cherry-studio ENOENT'))
+      } else {
+        listeners.get('spawn')?.()
+      }
+    })
+    return {
+      child,
+      pushStderr: (chunk) => {
+        for (const listener of stderrListeners) listener(Buffer.from(chunk))
+      },
+      emitExit: (code) => {
+        listeners.get('exit')?.(code)
+      }
     }
-    return new InstallerService({ appSupportDirectory: async () => appData, spawnDetached })
   }
 
-  function appWith(launchCommand: string): TrackedApp {
+  /** Lets the async `spawn` event fire before the test drives the child. */
+  function nextTick(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve))
+  }
+
+  /** Waits until `spawnDetached` has been called and its child is observable. */
+  async function waitForChild(): Promise<FakeChild> {
+    for (let i = 0; i < 100 && lastChild == null; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1))
+    }
+    if (lastChild == null) throw new Error('child was never spawned')
+    await nextTick()
+    return lastChild
+  }
+
+  function buildService(
+    emit: 'spawn' | 'error' = 'spawn',
+    launchEnvironment?: LaunchEnvironment
+  ): InstallerService {
+    const spawnDetached: DetachedSpawner = (executable, args, options) => {
+      calls.push({ executable, args: [...args], options })
+      lastChild = makeChild(emit)
+      return lastChild.child
+    }
+    return new InstallerService({
+      appSupportDirectory: async () => appData,
+      spawnDetached,
+      launchEnvironment,
+      launchExitGraceMs: 25
+    })
+  }
+
+  function appWith(launchCommand: string, packageName: string | null = null): TrackedApp {
     return new TrackedApp({
       repoOwner: 'owner',
       repoName: 'mytool',
       displayName: 'My Tool',
       launchCommand,
+      packageName,
       createdAt: new Date('2026-01-01T00:00:00Z')
     })
   }
@@ -1191,7 +1643,7 @@ describe('InstallerService detached launch', () => {
   })
 
   it('splits a command with arguments when it is not a path to an existing file', async () => {
-    const service = buildService()
+    const service = buildService('spawn', pathEnvironment({ code: '/usr/bin/code' }))
 
     await service.launchApp(appWith('code --no-sandbox'))
 
@@ -1203,8 +1655,148 @@ describe('InstallerService detached launch', () => {
     const service = buildService()
 
     await expect(service.launchApp(appWith('   '))).rejects.toThrow(
-      'Cannot launch: empty launch command'
+      'Could not launch mytool: no executable could be resolved'
     )
     expect(calls).toEqual([])
+  })
+
+  it('rejects with a clear message when the executable cannot be spawned', async () => {
+    const service = buildService(
+      'error',
+      pathEnvironment({ 'cherry-studio': '/usr/bin/cherry-studio' })
+    )
+
+    await expect(service.launchApp(appWith('cherry-studio'))).rejects.toThrow(
+      'Could not launch cherry-studio: spawn cherry-studio ENOENT'
+    )
+    // A failed launch must never be reported as a detached success.
+    expect(unref).not.toHaveBeenCalled()
+  })
+
+  it('returns the stored command and never re-derives when it launches successfully', async () => {
+    const packageFileList = vi.fn(async () => [])
+    const env: LaunchEnvironment = { ...pathEnvironment({ code: '/usr/bin/code' }), packageFileList }
+    const service = buildService('spawn', env)
+
+    await expect(service.launchApp(appWith('code --no-sandbox', 'pkg'))).resolves.toBe(
+      'code --no-sandbox'
+    )
+    // A stored command that resolves wins; the package payload is never read.
+    expect(packageFileList).not.toHaveBeenCalled()
+  })
+
+  it('re-derives the launch command from the package .desktop Exec and launches it when the stored command fails', async () => {
+    const service = buildService(
+      'spawn',
+      fixtureEnvironment({
+        packageName: 'cherrystudio',
+        desktopFile: 'CherryStudio.desktop',
+        executables: ['/opt/Cherry Studio/CherryStudio']
+      })
+    )
+
+    const effective = await service.launchApp(appWith('cherry-studio', 'cherrystudio'))
+
+    expect(effective).toBe('/opt/Cherry Studio/CherryStudio')
+    // The unusable stored command is rejected by the ladder, never spawned.
+    expect(calls.map((call) => call.executable)).toEqual(['/opt/Cherry Studio/CherryStudio'])
+  })
+
+  it('launches a NULL launchCommand app from the package payload (the hermes-desktop case)', async () => {
+    const service = buildService(
+      'spawn',
+      fixtureEnvironment({
+        packageName: 'hermes-desktop',
+        desktopFile: 'hermes-desktop.desktop',
+        executables: ['/opt/Hermes One/hermes-desktop']
+      })
+    )
+    const app = new TrackedApp({
+      repoOwner: 'owner',
+      repoName: 'hermes-desktop',
+      displayName: 'Hermes One',
+      launchCommand: null,
+      packageName: 'hermes-desktop',
+      createdAt: new Date('2026-01-01T00:00:00Z')
+    })
+
+    const effective = await service.launchApp(app)
+
+    expect(effective).toBe('/opt/Hermes One/hermes-desktop')
+    expect(calls[0].executable).toBe('/opt/Hermes One/hermes-desktop')
+    expect(calls[0].args).toEqual([])
+  })
+
+  it('fails without spawning anything when nothing in the ladder resolves', async () => {
+    const service = buildService('error', pathEnvironment({}))
+
+    await expect(service.launchApp(appWith('cherry-studio', 'cherrystudio'))).rejects.toThrow(
+      'Could not launch mytool: no executable could be resolved'
+    )
+    // The ladder rejects every candidate before spawning, so nothing runs.
+    expect(calls).toHaveLength(0)
+    expect(unref).not.toHaveBeenCalled()
+  })
+
+  it('resolves only once the child emits spawn, and unrefs the child', async () => {
+    const service = buildService('spawn', pathEnvironment({ code: '/usr/bin/code' }))
+
+    await expect(service.launchApp(appWith('code --no-sandbox'))).resolves.toBe('code --no-sandbox')
+    expect(unref).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects with the exit code and captured stderr when the child dies immediately', async () => {
+    const service = buildService('spawn', pathEnvironment({ taskwire: '/usr/bin/taskwire' }))
+    const launch = service.launchApp(appWith('taskwire'))
+    const child = await waitForChild()
+
+    // The loader aborts after spawn: a missing shared library and a non-zero exit.
+    child.pushStderr("/usr/bin/taskwire: libQt6Core.so.6: version 'Qt_6.10' not found\n")
+    child.emitExit(1)
+
+    await expect(launch).rejects.toThrow(
+      'Could not launch taskwire: exited with code 1: ' +
+        "/usr/bin/taskwire: libQt6Core.so.6: version 'Qt_6.10' not found"
+    )
+    // A failed launch must never be reported as a detached success.
+    expect(unref).not.toHaveBeenCalled()
+  })
+
+  it('resolves when the child exits 0 inside the grace window', async () => {
+    const service = buildService('spawn')
+    const launch = service.launchApp(appWith('true'))
+    const child = await waitForChild()
+
+    child.emitExit(0)
+
+    await expect(launch).resolves.toBe('true')
+  })
+
+  it('resolves and unrefs a child still running when the grace window closes', async () => {
+    const service = buildService('spawn', pathEnvironment({ code: '/usr/bin/code' }))
+
+    // No exit event: the child outlives the grace window and is detached.
+    await expect(service.launchApp(appWith('code --no-sandbox'))).resolves.toBe('code --no-sandbox')
+    expect(unref).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not double-wrap the launch error when the ladder resolves a bare name', async () => {
+    const service = buildService('error', pathEnvironment({ MyTool: '/usr/bin/MyTool' }))
+    const app = new TrackedApp({
+      repoOwner: 'owner',
+      repoName: 'MyTool',
+      displayName: 'My Tool',
+      createdAt: new Date('2026-01-01T00:00:00Z')
+    })
+
+    const failure = await service.launchApp(app).then(
+      () => null,
+      (error: Error) => error
+    )
+
+    // The inner error already reads "Could not launch <exe>: ..."; it must not
+    // be wrapped a second time into "Could not launch MyTool: Could not launch ...".
+    expect(failure?.message).toBe('Could not launch MyTool: spawn cherry-studio ENOENT')
+    expect(failure?.message.match(/Could not launch/g)).toHaveLength(1)
   })
 })

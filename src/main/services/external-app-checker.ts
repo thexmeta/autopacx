@@ -46,7 +46,6 @@ const VERSION_PATTERN = /(?:v|version\s+)?(\d+\.\d+(?:\.\d+)?(?:-[a-zA-Z0-9.-]+)
 const FALLBACK_VERSION_PATTERN = /^v?(\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z.-]+)?)$/
 
 const SUFFIX_PATTERN = /-(?:go|rust|desktop|linux|app|cli|gui|client|server|bin|bundle)$/g
-const DOT_SUFFIX_PATTERN = /\.(?:go|rust|desktop|linux|app|cli|gui|client|server|bin|bundle)$/g
 const NON_ALNUM_PATTERN = /[^a-z0-9]/g
 
 /**
@@ -71,7 +70,8 @@ export class ExternalAppChecker {
     this.exitTimeoutMs = options.exitTimeoutMs ?? DEFAULT_EXIT_TIMEOUT_MS
     this.debugLog = options.debugLog ?? (() => {})
     this.versionProvider =
-      options.versionProvider ?? ((app) => this.checkGuesses(app.repoName, generateAppGuesses(app)))
+      options.versionProvider ??
+      ((app) => this.checkIdentityGuesses(app.repoName, generateIdentityGuesses(app)))
     this.debVersionProvider =
       options.debVersionProvider ?? ((pkg) => this.checkGuesses(pkg.name, generateDebGuesses(pkg)))
   }
@@ -91,19 +91,34 @@ export class ExternalAppChecker {
   }
 
   /**
-   * Looks up `guesses` against dpkg and PATH.
+   * Returns the name of the first IDENTITY guess `dpkg-query` reports as an
+   * installed package, or null when none match or every probe fails.
    *
-   * Exact package-name matches are tried for every guess first; only if none of
-   * them hit do we fall back to the fuzzy `*$name*` wildcard, which can
-   * otherwise attribute an unrelated package's version to the app.
+   * Only identity guesses are probed — the repo name, the stored package name
+   * and the launch-command basename — so a fuzzy variant such as the
+   * suffix-stripped `ripgrep-all` -> `ripgrep` can never be mistaken for the
+   * app's own package. Reuses the exact probe version detection already uses,
+   * so a name found here is one whose version {@link checkIdentityGuesses}
+   * would read. Callers resolve the package's launch command from the returned
+   * name.
    */
-  private async checkGuesses(identifier: string, guesses: string[]): Promise<string | null> {
-    await this.log(
-      'ExternalAppChecker',
-      `Checking ${identifier} with guesses: [${guesses.join(', ')}]`
-    )
+  async findInstalledPackage(app: TrackedApp): Promise<string | null> {
+    for (const name of generateIdentityGuesses(app)) {
+      if ((await this.dpkgExactVersion(name)) !== null) {
+        await this.log('ExternalAppChecker', `Installed package for ${app.repoName}: ${name}`)
+        return name
+      }
+    }
+    await this.log('ExternalAppChecker', `No installed package found for ${app.repoName}`)
+    return null
+  }
 
-    // 1. Exact dpkg-query match, then a PATH binary, per guess.
+  /**
+   * The exact-name ladder shared by both lookups: per guess, an exact
+   * `dpkg-query` match, then a PATH binary whose owning package supplies the
+   * version. No fuzzy matching.
+   */
+  private async probeExactGuesses(guesses: string[]): Promise<string | null> {
     for (const name of guesses) {
       const exact = await this.dpkgExactVersion(name)
       if (exact !== null) return exact
@@ -111,8 +126,49 @@ export class ExternalAppChecker {
       const fromPath = await this.pathBinaryVersion(name)
       if (fromPath !== null) return fromPath
     }
+    return null
+  }
 
-    // 2. Wildcard fallback (last resort, only for reasonably long names).
+  /**
+   * Looks up `guesses` against dpkg and PATH, exact-name matches ONLY.
+   *
+   * This is the IDENTITY-only attribution used for tracked apps: a guess must
+   * name the app's own package (its repo name, stored package name, or
+   * launch-command basename) to decide the app is installed. The fuzzy
+   * `*$name*` wildcard is deliberately absent — it can attribute an unrelated
+   * package's version to the app (the `ripgrep-all` -> `ripgrep` class).
+   */
+  private async checkIdentityGuesses(
+    identifier: string,
+    guesses: string[]
+  ): Promise<string | null> {
+    await this.log(
+      'ExternalAppChecker',
+      `Checking ${identifier} with guesses: [${guesses.join(', ')}]`
+    )
+
+    const found = await this.probeExactGuesses(guesses)
+    if (found !== null) return found
+
+    await this.log('ExternalAppChecker', `No version found for ${identifier}`)
+    return null
+  }
+
+  /**
+   * Looks up `guesses` against dpkg and PATH, with the fuzzy `*$name*`
+   * wildcard as a LAST resort. Used for tracked deb packages, whose own name
+   * is authoritative and may legitimately be prefixed/suffixed by the distro.
+   */
+  private async checkGuesses(identifier: string, guesses: string[]): Promise<string | null> {
+    await this.log(
+      'ExternalAppChecker',
+      `Checking ${identifier} with guesses: [${guesses.join(', ')}]`
+    )
+
+    const exact = await this.probeExactGuesses(guesses)
+    if (exact !== null) return exact
+
+    // Wildcard fallback (last resort, only for reasonably long names).
     for (const name of guesses) {
       if (name.length < 4) continue
       const wildcard = await this.dpkgWildcardVersion(name)
@@ -383,76 +439,38 @@ export class ExternalAppChecker {
 }
 
 /**
- * Extracts potential package/app names from a filename.
+ * The IDENTITY guesses for an app: names that can only be the app's own
+ * package — its repo name, its stored package name, and its launch command's
+ * basename (or the whole command when it is a bare name).
+ *
+ * These decide whether the app is installed and which version to attribute.
+ * Fuzzy variants (a suffix-stripped `ripgrep-all` -> `ripgrep`, a `*name*`
+ * wildcard, a `.io` suffix, the repo owner, the fetched filename) are
+ * deliberately excluded: each can match an UNRELATED package and must never
+ * decide an install or a version.
  */
-export function extractNameGuessesFromFilename(fileName: string): string[] {
+function generateIdentityGuesses(app: TrackedApp): string[] {
   const guesses = new Set<string>()
 
-  // Extract everything before first version-like part or first -/_
-  const namePart = fileName.split(/[-_1-9]/)[0].toLowerCase()
-  if (namePart.length > 1) {
-    guesses.add(namePart)
-    guesses.add(`${namePart}.io`)
-  }
-
-  const firstSegment = fileName.split(/[-_]/)[0].toLowerCase()
-  if (firstSegment.length > 1) {
-    guesses.add(firstSegment)
-  }
-
-  return [...guesses]
-}
-
-function generateAppGuesses(app: TrackedApp): string[] {
-  const guesses = new Set<string>()
-
-  // 1. Explicit package name or launch command.
+  // 1. The explicit package name.
   if (app.packageName !== null && app.packageName.length > 0) {
     guesses.add(app.packageName)
   }
+
+  // 2. The launch command: a path's basename is the only part that can name a
+  //    package; a bare command is itself a candidate name.
   if (app.launchCommand !== null && app.launchCommand.length > 0) {
-    // If it's a full path, get the basename.
     guesses.add(lastSegment(app.launchCommand))
-    // Also try the whole command if it's just a name.
     if (!app.launchCommand.includes('/')) {
       guesses.add(app.launchCommand)
     }
   }
 
-  // 2. Repo name and variations.
-  const repoLower = app.repoName.toLowerCase()
-  guesses.add(repoLower)
+  // 3. The repository name.
+  guesses.add(app.repoName.toLowerCase())
 
-  // 3. Repo owner (often the package name for multi-repo projects).
-  const ownerLower = app.repoOwner.toLowerCase()
-  guesses.add(ownerLower)
-  guesses.add(`${ownerLower}.io`)
-
-  // Strip common suffixes like -go, -rust, -desktop.
-  const cleanRepo = repoLower.replace(SUFFIX_PATTERN, '').replace(DOT_SUFFIX_PATTERN, '')
-  if (cleanRepo !== repoLower) {
-    guesses.add(cleanRepo)
-  }
-
-  // Also try adding .io (common for modern apps).
-  guesses.add(`${cleanRepo}.io`)
-
-  // 4. Extract name from fetched package filename.
-  if (app.fetchedPackage !== null && app.fetchedPackage.length > 0) {
-    const fileName = lastSegment(app.fetchedPackage)
-    for (const guess of extractNameGuessesFromFilename(fileName)) {
-      guesses.add(guess)
-    }
-  }
-
-  // 5. Display name variations (first word).
-  const displayFirst = app.displayName.split(' ')[0].toLowerCase().replace(NON_ALNUM_PATTERN, '')
-  if (displayFirst.length > 2) {
-    guesses.add(displayFirst)
-    guesses.add(`${displayFirst}.io`)
-  }
-
-  return [...guesses]
+  // Blank sources contribute nothing.
+  return [...guesses].filter((guess) => guess.length > 0)
 }
 
 function generateDebGuesses(pkg: TrackedDebPackage): string[] {

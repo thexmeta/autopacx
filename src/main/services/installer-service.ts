@@ -3,7 +3,7 @@
 
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { lstatSync, promises as fs } from 'node:fs'
+import { constants, lstatSync, promises as fs } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import * as path from 'node:path'
 import { Readable } from 'node:stream'
@@ -66,6 +66,12 @@ export interface DetachedProcess {
   readonly stdout: NodeJS.ReadableStream | null
   readonly stderr: NodeJS.ReadableStream | null
   unref(): void
+  /** Emitted once the process has spawned successfully. */
+  once(event: 'spawn', listener: () => void): this
+  /** Emitted when the process could not be spawned (e.g. ENOENT). */
+  once(event: 'error', listener: (error: Error) => void): this
+  /** Emitted once the process terminates; `code` is null when signal-killed. */
+  once(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this
 }
 
 /** Spawns the detached launch process; injectable so tests can assert the options. */
@@ -92,6 +98,23 @@ export interface DownloadHttpClient {
 
 export type DownloadHttpClientFactory = () => DownloadHttpClient
 
+/**
+ * The system facts the launch ladder consults. Injectable so tests can drive
+ * the ladder from captured real package data (a `dpkg -L` listing and a
+ * `.desktop` Exec string) instead of hand-written file lists, and so a test can
+ * mark a path executable or non-executable without touching the machine.
+ */
+export interface LaunchEnvironment {
+  /** The file list `dpkg -L <packageName>` prints, or an empty list. */
+  packageFileList(packageName: string): Promise<string[]>
+  /** The raw value of the first `Exec=` line in `desktopFile`, or null. */
+  desktopExec(desktopFile: string): Promise<string | null>
+  /** Whether `candidate` is an existing regular file with the execute bit. */
+  isExecutable(candidate: string): Promise<boolean>
+  /** The absolute path `name` resolves to on PATH, or null. */
+  which(name: string): Promise<string | null>
+}
+
 export interface InstallResult {
   readonly launchCommand: string | null
   readonly packageName: string | null
@@ -106,9 +129,17 @@ export interface InstallerServiceOptions {
   readonly appSupportDirectory?: AppSupportDirectory
   readonly privilegedProcessRunner?: PrivilegedProcessRunner
   readonly packageLaunchCommandResolver?: (packageName: string | null) => Promise<string | null>
+  /** System facts the launch ladder reads; overridable so tests stay hermetic. */
+  readonly launchEnvironment?: LaunchEnvironment
   readonly httpClientFactory?: DownloadHttpClientFactory
   readonly debugLog?: DebugLog
   readonly spawnDetached?: DetachedSpawner
+  /**
+   * How long a launched child may run before its launch counts as successful.
+   * A non-zero exit within this window is surfaced as a launch failure;
+   * injectable so tests need not wait the production grace period.
+   */
+  readonly launchExitGraceMs?: number
   readonly maxDownloadBytes?: number
   /** Absolute path of the root-owned helper; defaults to the installed path. */
   readonly privilegedHelperPath?: string
@@ -126,6 +157,14 @@ interface DownloadedFileRecord {
 const DEFAULT_MAX_DOWNLOAD_BYTES = 1 << 30
 
 const DOWNLOAD_TIMEOUT_MS = 30_000
+
+/**
+ * How long a launched process may run before we treat the launch as successful.
+ * A GUI app that spawns then dies immediately (e.g. a missing shared library)
+ * exits well inside this window, so its failure is surfaced instead of being
+ * swallowed as a detached success.
+ */
+const DEFAULT_LAUNCH_EXIT_GRACE_MS = 1_500
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
@@ -284,6 +323,37 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/**
+ * Resolves when `stream` reaches EOF (or after a short bound), so a caller can
+ * read everything a dead child buffered on its stdio before reporting it. A
+ * missing or already-ended stream resolves immediately; the bound keeps a hung
+ * stream from stalling the launch verdict.
+ */
+function whenStdioEnded(stream: NodeJS.ReadableStream | null | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    if (stream == null) {
+      resolve()
+      return
+    }
+    if ((stream as unknown as { readableEnded?: boolean }).readableEnded === true) {
+      resolve()
+      return
+    }
+    let done = false
+    let timer: ReturnType<typeof setTimeout>
+    const finish = (): void => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve()
+    }
+    timer = setTimeout(finish, 200)
+    stream.on('end', finish)
+    stream.on('close', finish)
+    stream.on('error', finish)
+  })
+}
+
 /** The value of the first `Exec=` line in `desktopFile`, or null. */
 async function firstDesktopExecLine(desktopFile: string): Promise<string | null> {
   try {
@@ -297,12 +367,97 @@ async function firstDesktopExecLine(desktopFile: string): Promise<string | null>
   return null
 }
 
-/** Whether `candidate` is a directory entry holding a runnable program. */
-function isBinPath(candidate: string): boolean {
-  for (const dir of ['/usr/bin/', '/usr/local/bin/', '/bin/']) {
-    if (candidate.startsWith(dir) && candidate.length > dir.length) return true
+/** A `.desktop` field code (`%U`, `%F`, ...) or an escaped literal `%%`. */
+const DESKTOP_FIELD_CODE = /%[A-Za-z%]/g
+
+/**
+ * Extracts the executable token from a `.desktop` `Exec=` value.
+ *
+ * The value may quote the executable when its path contains spaces
+ * (`"/opt/Cherry Studio/CherryStudio" %U`) and always ends with arguments and
+ * field codes (`%U`, `%F`, ...). Field codes are dropped, a leading quoted
+ * token is unquoted, and the first remaining token is the executable. Splitting
+ * naively on whitespace would turn `"/opt/Cherry` into the token, which matches
+ * no shipped binary.
+ *
+ * `%%` is the field-code escape for a literal `%` (freedesktop spec), so it is
+ * preserved rather than dropped: replacing every `%x` with a space in a single
+ * pass would turn `foo%%bar` into `foo` and lose the real token.
+ */
+function desktopExecToken(exec: string): string | null {
+  const withoutFieldCodes = exec
+    .replace(DESKTOP_FIELD_CODE, (code) => (code === '%%' ? '%' : ' '))
+    .trim()
+  if (withoutFieldCodes.length === 0) return null
+  if (withoutFieldCodes.startsWith('"')) {
+    const end = withoutFieldCodes.indexOf('"', 1)
+    if (end > 0) return withoutFieldCodes.slice(1, end)
   }
-  return false
+  const token = withoutFieldCodes.split(/\s+/)[0]
+  return token.length > 0 ? token : null
+}
+
+/**
+ * Whether `candidate` is an existing regular file carrying the execute bit.
+ *
+ * `access(X_OK)` alone is not enough: a directory is "executable" (searchable)
+ * for its owner, so `/opt/App/resources` would pass. The regular-file check
+ * comes first, then the execute bit — the two facts a spawn needs.
+ */
+async function isExecutableFile(candidate: string): Promise<boolean> {
+  try {
+    if (!(await fs.stat(candidate)).isFile()) return false
+    await fs.access(candidate, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Resolves `name` against `PATH`, returning the first executable match. */
+async function whichOnPath(name: string): Promise<string | null> {
+  if (name.length === 0 || name.includes('/')) return null
+  const pathValue = process.env['PATH']
+  if (pathValue == null || pathValue.length === 0) return null
+  for (const dir of pathValue.split(':')) {
+    if (dir.length === 0) continue
+    const candidate = path.join(dir, name)
+    if (await isExecutableFile(candidate)) return candidate
+  }
+  return null
+}
+
+/** The real system facts: `dpkg -L`, `.desktop` files, the execute bit, PATH. */
+function defaultLaunchEnvironment(): LaunchEnvironment {
+  return {
+    async packageFileList(packageName) {
+      try {
+        const res = await runProcess('dpkg', ['-L', packageName])
+        if (res.exitCode !== 0) return []
+        return res.stdout
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0)
+      } catch {
+        // A package the system does not know simply ships nothing.
+        return []
+      }
+    },
+    desktopExec: firstDesktopExecLine,
+    isExecutable: isExecutableFile,
+    which: whichOnPath
+  }
+}
+
+/**
+ * Executables a self-contained bundle ships beside its entry point but never
+ * launches directly (Chromium/Electron helpers).
+ */
+const OPT_BUNDLE_HELPERS = new Set(['chrome-sandbox', 'chrome_crashpad_handler'])
+
+/** Case- and separator-insensitive key for matching an executable to a package. */
+function normalizeExecutableName(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, '')
 }
 
 /** The names this app's own executable could plausibly be shipped under. */
@@ -340,6 +495,9 @@ export class InstallerService {
   /** Derives the launch command for a just-installed package from its payload. */
   packageLaunchCommandResolver: (packageName: string | null) => Promise<string | null>
 
+  /** System facts the launch ladder reads (package payload, PATH, execute bit). */
+  launchEnvironment: LaunchEnvironment
+
   /** Builds the HTTP client used by {@link downloadFile}. */
   httpClientFactory: DownloadHttpClientFactory
 
@@ -354,6 +512,7 @@ export class InstallerService {
 
   private readonly debugLog: DebugLog
   private readonly spawnDetached: DetachedSpawner
+  private readonly launchExitGraceMs: number
 
   /**
    * Bytes of every file this instance downloaded, keyed by absolute path, so
@@ -368,9 +527,11 @@ export class InstallerService {
     this.privilegedProcessRunner = options.privilegedProcessRunner ?? defaultPrivilegedProcessRunner
     this.packageLaunchCommandResolver =
       options.packageLaunchCommandResolver ?? ((name) => this.resolvePackageLaunchCommand(name))
+    this.launchEnvironment = options.launchEnvironment ?? defaultLaunchEnvironment()
     this.httpClientFactory = options.httpClientFactory ?? createNodeDownloadClient
     this.debugLog = options.debugLog ?? noopDebugLog
     this.spawnDetached = options.spawnDetached ?? defaultDetachedSpawner
+    this.launchExitGraceMs = options.launchExitGraceMs ?? DEFAULT_LAUNCH_EXIT_GRACE_MS
     this.maxDownloadBytes = options.maxDownloadBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES
     this.privilegedHelperPath = options.privilegedHelperPath ?? AUTOPACX_HELPER_PATH
     this.helperInstalled = options.helperInstalled ?? (() => fileExists(this.privilegedHelperPath))
@@ -1038,7 +1199,7 @@ export class InstallerService {
           'same method used to install it.'
       )
     } else {
-      throw new Error('Uninstall not supported for this app (missing package info)')
+      throw new Error('Uninstall is not supported for this app.')
     }
   }
 
@@ -1155,11 +1316,194 @@ export class InstallerService {
 
   // --- launch ---------------------------------------------------------------
 
-  async launchApp(app: TrackedApp): Promise<void> {
-    if (app.launchCommand != null) {
-      // If we have a stored command/path, use it (may include arguments).
-      await this.startDetached(app.launchCommand)
-      return
+  /**
+   * Resolves the command that actually launches `app`, or null when nothing on
+   * this system can run it.
+   *
+   * ONE deterministic ladder, shared by {@link launchApp}, AppService's install
+   * gate and {@link installPackage}. Every rung is a candidate that is CONFIRMED
+   * usable before it is returned, so a stored path that no longer exists, or a
+   * bundle entry without the execute bit, is skipped instead of being spawned
+   * into an ENOENT/EACCES:
+   *
+   *  1. the stored `launchCommand` (a bare name must answer on PATH, an
+   *     absolute path must be an existing executable file);
+   *  2. the owning package's `.desktop` Exec, parsed, when it names a shipped,
+   *     executable program;
+   *  3. the package payload's executables, matched uniquely against the
+   *     package/repo/display name;
+   *  4. `which` over the plausible package names.
+   *
+   * The ladder runs for a null `launchCommand` too — that is the hermes-desktop
+   * / tolaria case, where the stored command is absent but the package ships a
+   * perfectly good entry point.
+   */
+  async resolveLaunchCommand(app: TrackedApp): Promise<string | null> {
+    // 1. A stored command that still resolves wins, arguments and all.
+    const stored = app.launchCommand
+    if (stored != null && stored.trim().length > 0 && (await this.commandUsable(stored))) {
+      return stored
+    }
+
+    const packageName =
+      app.packageName != null && app.packageName.trim().length > 0
+        ? app.packageName.trim()
+        : null
+    return this.resolvePackageCommand(packageName, app)
+  }
+
+  /**
+   * The ONE X_OK-verified package-resolution primitive, shared by the launch
+   * path ({@link resolveLaunchCommand}) and the install-time resolver
+   * ({@link resolvePackageLaunchCommand}, used by {@link installPackage}).
+   *
+   * The ladder is ordered and deterministic — the package's `.desktop` Exec
+   * (parsed), then the package payload's executables, then `which` over the
+   * plausible names — and every absolute candidate is confirmed an existing
+   * EXECUTABLE file (X_OK), never a mere regular file. A self-contained `/opt`
+   * bundle entry that carries no execute bit (the `/opt/Wave/waveterm` class) is
+   * therefore skipped rather than persisted as a launch command.
+   *
+   * `app` supplies the repo/display name hints for the payload step; the install
+   * gate has no tracked app and passes null. `packageName` may be null — that is
+   * the hermes-desktop / tolaria case, where a stored command is absent and only
+   * the PATH step remains.
+   */
+  private async resolvePackageCommand(
+    packageName: string | null,
+    app: TrackedApp | null
+  ): Promise<string | null> {
+    const env = this.launchEnvironment
+
+    if (packageName != null) {
+      const files = await env.packageFileList(packageName)
+
+      // 2. The package's own desktop entry names its GUI entry point.
+      for (const desktop of files.filter((file) => file.endsWith('.desktop'))) {
+        const exec = await env.desktopExec(desktop)
+        if (exec == null) continue
+        const token = desktopExecToken(exec)
+        if (token == null) continue
+        if (path.isAbsolute(token)) {
+          if (files.includes(token) && (await env.isExecutable(token))) return token
+          continue
+        }
+        // A bare Exec token names a program the package must itself ship. A
+        // wrapper such as `env` (from `Exec=env VAR=1 app %U`) names nothing the
+        // package ships and is skipped, so it can never be launched as itself.
+        const shipped = files.filter(
+          (file) => path.isAbsolute(file) && path.basename(file) === token
+        )
+        const executable: string[] = []
+        for (const candidate of shipped) {
+          if (await env.isExecutable(candidate)) executable.push(candidate)
+        }
+        if (executable.length === 1) return executable[0]
+      }
+
+      // 3. No usable desktop entry: pick the package's own executable payload.
+      const fromPayload = await this.packagePayloadCommand(files, app, packageName, env)
+      if (fromPayload != null) return fromPayload
+    }
+
+    // 4. A plausible name that answers on PATH.
+    for (const name of this.launchNameCandidates(app, packageName)) {
+      if (await env.which(name)) return name
+    }
+    return null
+  }
+
+  /**
+   * Whether a stored command is usable: an absolute (or slash-bearing) path
+   * must be an existing executable file, a bare name must answer on PATH. A
+   * command may carry arguments (`code --no-sandbox`), so the executable token
+   * is checked when the whole string is not itself a path.
+   */
+  private async commandUsable(command: string): Promise<boolean> {
+    const trimmed = command.trim()
+    if (trimmed.length === 0) return false
+    const env = this.launchEnvironment
+    if (trimmed.includes('/')) {
+      if (await env.isExecutable(trimmed)) return true
+      const token = trimmed.split(/\s+/)[0]
+      return token !== trimmed && (await env.isExecutable(token))
+    }
+    const name = trimmed.split(/\s+/)[0]
+    return (await env.which(name)) != null
+  }
+
+  /**
+   * The package's own executable, chosen from the executables its payload
+   * ships. Shared libraries (`.so...`), data files (any basename with a dot)
+   * and the Chromium bundle helpers are excluded. A single candidate is the
+   * answer; several are disambiguated by matching the basename against the
+   * package name, repo name and display name — never guessed.
+   */
+  private async packagePayloadCommand(
+    files: readonly string[],
+    app: TrackedApp | null,
+    packageName: string,
+    env: LaunchEnvironment
+  ): Promise<string | null> {
+    const candidates: string[] = []
+    for (const file of files) {
+      if (!path.isAbsolute(file)) continue
+      const basename = path.basename(file)
+      if (basename.length === 0 || basename.includes('.')) continue
+      if (OPT_BUNDLE_HELPERS.has(basename)) continue
+      if (await env.isExecutable(file)) candidates.push(file)
+    }
+
+    if (candidates.length === 0) return null
+    if (candidates.length === 1) return candidates[0]
+
+    const wanted = new Set<string>()
+    const hints = app != null ? [packageName, app.repoName, app.displayName.split(/\s+/)[0] ?? ''] : [packageName]
+    for (const value of hints) {
+      const normalized = normalizeExecutableName(value)
+      if (normalized.length > 0) wanted.add(normalized)
+    }
+    const matches = candidates.filter((candidate) =>
+      wanted.has(normalizeExecutableName(path.basename(candidate)))
+    )
+    return matches.length === 1 ? matches[0] : null
+  }
+
+  /**
+   * The plausible bare command names, in ladder order: the repo name, its
+   * lowercase form, the package name, then the display name's first token.
+   * The `.desktop` Exec is deliberately absent: a bare Exec token is matched
+   * against the package payload in step 2 instead, so a launcher wrapper such
+   * as `env` can never be returned as the command itself.
+   */
+  private launchNameCandidates(app: TrackedApp | null, packageName: string | null): string[] {
+    const names: string[] = []
+    const add = (value: string | null | undefined): void => {
+      const name = value?.trim()
+      if (name != null && name.length > 0 && !names.includes(name)) names.push(name)
+    }
+    if (app != null) {
+      add(app.repoName)
+      add(app.repoName.toLowerCase())
+    }
+    add(packageName)
+    if (app != null) add(app.displayName.split(/\s+/)[0])
+    return names
+  }
+
+  /**
+   * Launches `app` through the ladder and returns the command that was used.
+   *
+   * The ladder resolves a usable command for both a null and a non-null stored
+   * `launchCommand`; if it finds none the launch fails with a clear message
+   * rather than spawning a guess into an ENOENT/EACCES. An old AppImage with no
+   * stored path falls back to the app-images directory.
+   */
+  async launchApp(app: TrackedApp): Promise<string | null> {
+    const command = await this.resolveLaunchCommand(app)
+    if (command != null) {
+      await this.startDetached(command)
+      return command
     }
 
     if (app.installType === InstallType.appImage && app.installedVersion != null) {
@@ -1168,30 +1512,15 @@ export class InstallerService {
       const entries = await fs.readdir(appImageDir)
       for (const entry of entries) {
         if (entry.toLowerCase().includes(app.repoName.toLowerCase())) {
-          await this.startDetached(path.join(appImageDir, entry))
-          return
+          const fallback = path.join(appImageDir, entry)
+          await this.startDetached(fallback)
+          return fallback
         }
       }
       throw new Error('Could not find AppImage to launch')
-    } else {
-      // For system installs, try running the repo name as command.
-      try {
-        await this.startDetached(app.repoName)
-      } catch (error) {
-        // Try lowercase as fallback (common for Linux binaries).
-        if (app.repoName !== app.repoName.toLowerCase()) {
-          try {
-            await this.startDetached(app.repoName.toLowerCase())
-            return
-          } catch {
-            // Ignore and throw the original error.
-          }
-        }
-        throw new Error(`Could not launch ${app.repoName}: ${errorMessage(error)}`, {
-          cause: error
-        })
-      }
     }
+
+    throw new Error(`Could not launch ${app.repoName}: no executable could be resolved`)
   }
 
   async launchDebPackage(pkg: TrackedDebPackage): Promise<void> {
@@ -1207,14 +1536,23 @@ export class InstallerService {
   }
 
   /**
-   * Starts `command` without waiting for it.
+   * Starts `command` detached, resolving once the child has spawned and
+   * rejecting if it cannot be spawned (e.g. the executable is missing) or dies
+   * immediately with a non-zero exit.
    *
    * A launch command may be a bare executable path that itself contains spaces
    * (e.g. `/opt/My App/bin/app`), or a command with arguments (e.g.
    * `code --no-sandbox`). Splitting on whitespace would corrupt the former, so
-   * the whole string is used verbatim when it resolves to an existing file;
-   * otherwise it is split into executable + arguments. Both output streams are
-   * drained so a chatty child cannot deadlock once the pipe buffer fills up.
+   * the whole string is used verbatim when it resolves to an existing
+   * EXECUTABLE file (X_OK); otherwise it is split into executable + arguments.
+   * Both output streams are drained so a chatty child cannot deadlock once the
+   * pipe buffer fills up, and stderr is kept so a fast failure can report why.
+   *
+   * A process that spawns successfully but exits non-zero within a short grace
+   * window (e.g. a missing shared library) is a failed launch, not a detached
+   * success, so it rejects with the exit code and the captured stderr. An exit
+   * 0 inside the window resolves (a legitimately fast CLI is not an error), as
+   * does a child still running when the window closes, which is then unref'd.
    */
   private async startDetached(command: string): Promise<void> {
     const trimmed = command.trim()
@@ -1223,7 +1561,7 @@ export class InstallerService {
     }
     let executable: string
     let args: string[]
-    if (await fileExists(trimmed)) {
+    if (await isExecutableFile(trimmed)) {
       executable = trimmed
       args = []
     } else {
@@ -1236,8 +1574,59 @@ export class InstallerService {
       stdio: ['ignore', 'pipe', 'pipe']
     })
     child.stdout?.on('data', () => {})
-    child.stderr?.on('data', () => {})
-    child.unref()
+    let stderr = ''
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      stderr += chunk.toString()
+    })
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const settle = (fn: () => void): void => {
+        if (settled) return
+        settled = true
+        if (timer != null) clearTimeout(timer)
+        fn()
+      }
+      child.once('spawn', () => {
+        // Give the child a short window to fail; a still-running process is
+        // treated as launched and detached. A settle may already have happened
+        // (e.g. an exit emitted before spawn), in which case do nothing.
+        if (settled) return
+        timer = setTimeout(() => {
+          settle(() => {
+            child.unref()
+            resolve()
+          })
+        }, this.launchExitGraceMs)
+      })
+      child.once('exit', (code) => {
+        settle(async () => {
+          if (code === 0) {
+            resolve()
+            return
+          }
+          // A dead child's stderr reaches EOF, so wait for it to flush before
+          // reporting: 'data' events buffered when 'exit' fires are still queued
+          // and would otherwise truncate the captured detail.
+          await whenStdioEnded(child.stderr)
+          const detail = stderr.trim()
+          const cause = code === null ? 'terminated by a signal' : `exited with code ${code}`
+          reject(
+            new Error(
+              `Could not launch ${executable}: ${cause}` +
+                `${detail.length > 0 ? `: ${detail}` : ''}`
+            )
+          )
+        })
+      })
+      child.once('error', (error) => {
+        settle(() => {
+          reject(
+            new Error(`Could not launch ${executable}: ${errorMessage(error)}`, { cause: error })
+          )
+        })
+      })
+    })
   }
 
   // --- asset identification -------------------------------------------------
@@ -1299,54 +1688,20 @@ export class InstallerService {
   // --- launch command resolution -------------------------------------------
 
   /**
-   * Picks the executable to launch from a package's payload.
+   * The install-time launch-command resolver: derives the command for a
+   * just-installed package from its payload.
    *
-   * `files` is the package's file list as `dpkg -L` prints it, and
-   * `desktopExec` maps each `.desktop` path to the raw value of its `Exec=`
-   * line. Prefer the GUI entry point the package's own desktop file names, then
-   * a single binary, and return null rather than guess between several.
-   */
-  static chooseLaunchCommand(
-    files: readonly string[],
-    desktopExec: ReadonlyMap<string, string>
-  ): string | null {
-    const binaries = files.filter(isBinPath)
-
-    for (const desktop of files.filter((file) => file.endsWith('.desktop'))) {
-      const exec = desktopExec.get(desktop)
-      if (exec == null || exec.trim().length === 0) continue
-      // Exec values carry arguments and field codes, e.g. `fluxdown-desktop %U`.
-      const token = exec.trim().split(/\s+/)[0]
-      const match = binaries.filter((binary) => path.basename(binary) === token)
-      if (match.length === 1) return match[0]
-    }
-
-    if (binaries.length === 1) return binaries[0]
-    return null
-  }
-
-  /**
-   * Reads `packageName`'s file list and desktop entries and picks the
-   * executable it should be launched with.
+   * It is a thin wrapper over the ONE shared resolution primitive
+   * ({@link resolvePackageCommand}) — the same X_OK-verified ladder the launch
+   * path uses — so an install can never persist a command the launch path would
+   * reject (a shipped-but-not-executable `/opt` bundle entry, say). There is no
+   * tracked app at install time, so only the package name drives the payload
+   * disambiguation.
    */
   private async resolvePackageLaunchCommand(packageName: string | null): Promise<string | null> {
     if (packageName == null || packageName.length === 0) return null
     try {
-      const res = await runProcess('dpkg', ['-L', packageName])
-      if (res.exitCode !== 0) return null
-
-      const files = res.stdout
-        .split('\n')
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0)
-
-      const desktopExec = new Map<string, string>()
-      for (const desktop of files.filter((file) => file.endsWith('.desktop'))) {
-        const exec = await firstDesktopExecLine(desktop)
-        if (exec != null) desktopExec.set(desktop, exec)
-      }
-
-      return InstallerService.chooseLaunchCommand(files, desktopExec)
+      return await this.resolvePackageCommand(packageName, null)
     } catch (error) {
       await this.log(
         'InstallerService',

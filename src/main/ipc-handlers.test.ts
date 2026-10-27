@@ -169,9 +169,13 @@ function makeHarness(init: HarnessInit = {}) {
     launchDebPackage: vi.fn()
   }
   const database: DatabaseLike = { fetchDebInfo: vi.fn() }
+  const findInstalledPackage = vi.fn()
+  const isExecutableOnPath = vi.fn()
   const external: ExternalCheckerLike = {
     getExternalVersion: vi.fn(),
-    getExternalDebVersion: vi.fn()
+    getExternalDebVersion: vi.fn(),
+    findInstalledPackage,
+    isExecutableOnPath
   }
   const token: TokenLike = { hasToken: vi.fn(), setToken: vi.fn() }
   const config: ConfigLike = { exportConfig: vi.fn(), importConfig: vi.fn() }
@@ -259,6 +263,8 @@ function makeHarness(init: HarnessInit = {}) {
     pacstallRegistry,
     installLocation,
     emit,
+    findInstalledPackage,
+    isExecutableOnPath,
     getApps: () => apps,
     getDebs: () => debPackages,
     getPacstall: () => pacstallPackages,
@@ -439,6 +445,8 @@ describe('uninstall handlers', () => {
       packageName: 'app'
     })
     const h = makeHarness({ apps: [app] })
+    // dpkg owns the package (system evidence), so the install is verifiable.
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app')
 
     await h.handlers.uninstallApp([app.toMap()])
 
@@ -455,10 +463,49 @@ describe('uninstall handlers', () => {
   })
 
   it('propagates a store-write failure from uninstallApp', async () => {
-    const h = makeHarness({ apps: [trackedApp({ installedVersion: 'v1.0.0' })] })
+    const app = trackedApp({
+      installedVersion: 'v1.0.0',
+      installType: InstallType.deb,
+      packageName: 'app'
+    })
+    const h = makeHarness({ apps: [app] })
+    // dpkg owns the package (system evidence), so the install verifies and the
+    // uninstall reaches the store write that is about to fail.
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app')
     vi.mocked(h.store.writeApps).mockRejectedValueOnce(new Error('disk full'))
 
-    await expect(h.handlers.uninstallApp([trackedApp().toMap()])).rejects.toThrow(/disk full/)
+    await expect(h.handlers.uninstallApp([app.toMap()])).rejects.toThrow(/disk full/)
+  })
+
+  it('throws "<displayName> is not installed" for an app with no verifiable install', async () => {
+    // A stale row: nothing on disk, no dpkg package, no recorded install type.
+    const h = makeHarness()
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+
+    await expect(
+      h.handlers.uninstallApp([trackedApp({ displayName: 'Spacedrive' }).toMap()])
+    ).rejects.toThrow('Spacedrive is not installed')
+    expect(h.installer.uninstallPackage).not.toHaveBeenCalled()
+    expect(h.store.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('delegates a detected dpkg package with a null install type and clears the state', async () => {
+    const app = trackedApp({ packageName: null, installType: null, launchCommand: null })
+    const h = makeHarness({ apps: [app] })
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('copyclip')
+
+    await h.handlers.uninstallApp([app.toMap()])
+
+    const passed = vi.mocked(h.installer.uninstallPackage).mock.calls[0]?.[0]
+    expect(passed?.packageName).toBe('copyclip')
+    expect(passed?.installType).toBe(InstallType.deb)
+
+    const stored = h.getApps()[0]
+    expect(stored?.installedVersion).toBeNull()
+    expect(stored?.installType).toBeNull()
+    expect(stored?.launchCommand).toBeNull()
+    expect(stored?.packageName).toBeNull()
+    expect(stored?.lastChecked).toBeInstanceOf(Date)
   })
 
   it('uninstalls a deb package through the installer and clears its persisted state', async () => {
@@ -614,8 +661,45 @@ describe('operation progress events', () => {
 describe('launchApp', () => {
   it('launches the app through the installer', async () => {
     const h = makeHarness()
-    await h.handlers.launchApp([trackedApp().toMap()])
+    // dpkg owns the package (system evidence), so the install is verifiable.
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app')
+    await h.handlers.launchApp([
+      trackedApp({ installType: InstallType.deb, packageName: 'app' }).toMap()
+    ])
     expect(h.installer.launchApp).toHaveBeenCalledTimes(1)
+  })
+
+  it('throws "<displayName> is not installed" for an app with no verifiable install', async () => {
+    const h = makeHarness()
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+
+    await expect(
+      h.handlers.launchApp([trackedApp({ displayName: 'USearch' }).toMap()])
+    ).rejects.toThrow('USearch is not installed')
+    expect(h.installer.launchApp).not.toHaveBeenCalled()
+  })
+
+  it('persists the corrected launch command and still returns undefined', async () => {
+    const app = trackedApp({
+      launchCommand: '/stale/cmd',
+      installType: InstallType.deb,
+      packageName: 'app'
+    })
+    const h = makeHarness({ apps: [app] })
+    // dpkg owns the package (system evidence), so the install is verifiable.
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app')
+    // The installer self-heals the stale command and reports the effective one.
+    vi.mocked(h.installer.launchApp).mockResolvedValue('/usr/bin/app')
+
+    const result = await h.handlers.launchApp([app.toMap()])
+
+    expect(result).toBeUndefined()
+    expect(h.installer.launchApp).toHaveBeenCalledTimes(1)
+    // The correction is observable through the store the repo writes to…
+    expect(h.getApps()[0]?.launchCommand).toBe('/usr/bin/app')
+    // …and through the read handler that surfaces persisted apps.
+    const wire = (await h.handlers.getApps([])) as Array<Record<string, unknown>>
+    expect(wire[0]?.['launch_command']).toBe('/usr/bin/app')
   })
 })
 

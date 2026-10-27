@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Cherry Studio
+Exec="/opt/Cherry Studio/CherryStudio" %U
+Terminal=false
+Type=Application
+Icon=CherryStudio
+StartupWMClass=CherryStudio
+Comment=A powerful AI assistant for producer.
+MimeType=x-scheme-handler/cherrystudio;x-scheme-handler/cherrystudio;x-scheme-handler/cherrystudio;
+Categories=Utility;
