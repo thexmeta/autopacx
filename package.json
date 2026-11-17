@@ -16,6 +16,7 @@
     "typecheck:web": "tsc --noEmit -p tsconfig.json",
     "typecheck": "pnpm run typecheck:node && pnpm run typecheck:web",
     "test": "vitest run",
+    "test:safe": "bash scripts/test-watchdog.sh",
     "test:watch": "vitest",
     "lint": "eslint .",
     "format": "prettier --write .",

@@ -164,6 +164,25 @@ describe('request schemas — add inputs', () => {
     ).toBe(true)
   })
 
+  it('accepts an optional targetPath and still parses a payload without one', () => {
+    const result = AddAppArgsSchema.safeParse([
+      { repoOwner: 'o', repoName: 'r', displayName: 'D', targetPath: '/usr/local/bin/app' }
+    ])
+    expect(result.success).toBe(true)
+    expect(result.data?.[0].targetPath).toBe('/usr/local/bin/app')
+    expect(
+      AddAppArgsSchema.safeParse([
+        { repoOwner: 'o', repoName: 'r', displayName: 'D', targetPath: null }
+      ]).success
+    ).toBe(true)
+    // Omitted entirely: the legacy payload shape still parses, with no target.
+    const withoutTarget = AddAppArgsSchema.safeParse([
+      { repoOwner: 'o', repoName: 'r', displayName: 'D' }
+    ])
+    expect(withoutTarget.success).toBe(true)
+    expect(withoutTarget.data?.[0].targetPath).toBeUndefined()
+  })
+
   it('accepts a valid addDebPackage input and rejects a blank or non-HTTPS url', () => {
     expect(
       AddDebPackageArgsSchema.safeParse([{ name: 'n', packageUrl: 'https://x/y.deb' }]).success
