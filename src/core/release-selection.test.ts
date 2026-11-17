@@ -80,9 +80,9 @@ describe('release-selection filterAssets', () => {
     })
     const r = release({ assets: [asset('taskwire'), asset('tool-arm64.deb')] })
 
-    expect(
-      filterAssets(r, { architectures: ['amd64'], app }, appAware).map((a) => a.name)
-    ).toEqual(['taskwire'])
+    expect(filterAssets(r, { architectures: ['amd64'], app }, appAware).map((a) => a.name)).toEqual(
+      ['taskwire']
+    )
     expect(filterAssets(r, { architectures: ['amd64'] }, appAware)).toEqual([])
   })
 })
@@ -116,7 +116,11 @@ describe('release-selection findLatestMatchingRelease', () => {
 
   it('returns null when nothing matches', () => {
     expect(
-      findLatestMatchingRelease([release({ assets: [asset('a.rpm')] })], { assetFilterPattern: '*.deb' }, classify)
+      findLatestMatchingRelease(
+        [release({ assets: [asset('a.rpm')] })],
+        { assetFilterPattern: '*.deb' },
+        classify
+      )
     ).toBeNull()
   })
 })
@@ -138,6 +142,67 @@ describe('release-selection selectPackageInfo', () => {
       downloadUrl: null,
       releaseDate: '2026-01-02T03:04:05.000Z'
     })
+  })
+
+  it('prefers the asset naming the installed package over the first asset', () => {
+    const r = release({
+      assets: [
+        asset('clickhouse-client_26.10.5.57_amd64.deb'),
+        asset('clickhouse-server_26.10.5.57_amd64.deb')
+      ]
+    })
+
+    // Without the installed name the first asset wins, so the preference is
+    // what moves the pick — not an accident of ordering.
+    expect(selectPackageInfo(r, ['amd64']).packageName).toBe(
+      'clickhouse-client_26.10.5.57_amd64.deb'
+    )
+    expect(selectPackageInfo(r, ['amd64'], 'clickhouse-server').packageName).toBe(
+      'clickhouse-server_26.10.5.57_amd64.deb'
+    )
+  })
+
+  it('keeps the current pick when the installed package matches no asset', () => {
+    const r = release({
+      assets: [
+        asset('clickhouse-client_26.10.5.57_amd64.deb'),
+        asset('clickhouse-server_26.10.5.57_amd64.deb')
+      ]
+    })
+
+    expect(selectPackageInfo(r, ['amd64'], 'postgresql-16').packageName).toBe(
+      'clickhouse-client_26.10.5.57_amd64.deb'
+    )
+    expect(selectPackageInfo(r, ['amd64'], '').packageName).toBe(
+      'clickhouse-client_26.10.5.57_amd64.deb'
+    )
+  })
+
+  it('applies the architecture preference inside the installed-package matches', () => {
+    const r = release({
+      assets: [
+        asset('clickhouse-server_26.10.5.57_arm64.deb'),
+        asset('clickhouse-server_26.10.5.57_amd64.deb'),
+        asset('clickhouse-client_26.10.5.57_amd64.deb')
+      ]
+    })
+
+    expect(selectPackageInfo(r, ['amd64'], 'clickhouse-server').packageName).toBe(
+      'clickhouse-server_26.10.5.57_amd64.deb'
+    )
+  })
+
+  it('never lets a name match on another architecture override the arch gate', () => {
+    const r = release({
+      assets: [
+        asset('clickhouse-client_26.10.5.57_amd64.deb'),
+        asset('clickhouse-server_26.10.5.57_arm64.deb')
+      ]
+    })
+
+    expect(selectPackageInfo(r, ['amd64'], 'clickhouse-server').packageName).toBe(
+      'clickhouse-client_26.10.5.57_amd64.deb'
+    )
   })
 })
 

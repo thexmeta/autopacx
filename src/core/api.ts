@@ -149,8 +149,18 @@ export interface OperationProgressEvent {
   readonly detail?: string
 }
 
+/**
+ * A tracked collection changed outside any renderer-initiated write (for
+ * example the startup reconcile sweep). The renderer invalidates exactly these
+ * query keys instead of guessing which list went stale.
+ */
+export interface DataChangedEvent {
+  readonly kind: 'data-changed'
+  readonly keys: ('apps' | 'debPackages' | 'pacstallPackages')[]
+}
+
 /** Discriminated union of every event pushed on {@link IPC_EVENT_CHANNEL}. */
-export type IpcEvent = BatchProgressEvent | OperationProgressEvent
+export type IpcEvent = BatchProgressEvent | OperationProgressEvent | DataChangedEvent
 
 /**
  * The snake_case wire form of a {@link TrackedApp} as it crosses the IPC
@@ -312,6 +322,12 @@ export interface AddAppInput {
   readonly packageName?: string | null
   /** Expected install format (see {@link InstallType}); null when unspecified. */
   readonly installType?: string | null
+  /**
+   * Destination the app's install was requested for (a full file path for a
+   * raw binary). Persisted so a later install without an explicit option
+   * reuses the same destination.
+   */
+  readonly targetPath?: string | null
 }
 
 /** Input for {@link AutopacxApi.addDebPackage}. */

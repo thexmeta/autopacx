@@ -44,6 +44,12 @@ export interface ReleaseFilterOptions {
 export interface LatestReleaseOptions extends ReleaseFilterOptions {
   readonly tagPrefix?: string | null
   readonly includePrerelease?: boolean
+  /**
+   * The package already installed for the app, forwarded to
+   * {@link selectPackageInfo} so the pick favours the asset naming it. Absent
+   * (or unmatched) leaves the selection unchanged.
+   */
+  readonly installedPackageName?: string | null
 }
 
 /** The newest matching release with its pre-filter asset count. */
@@ -181,37 +187,54 @@ export function findLatestMatchingRelease(
  * The asset is the first one matching any requested architecture; when no
  * architecture filter is set, or none matches, it falls back to the first asset
  * in the (already asset-filtered) release.
+ *
+ * `installedPackageName` biases the pick towards the asset naming the package
+ * already installed: a release that ships both a server and a client package
+ * (ClickHouse) would otherwise "upgrade" a server with the alphabetically first
+ * client deb. The preference only reorders within the architecture rule — an
+ * asset naming the installed package on another architecture never beats an
+ * arch-matching one — and an absent/blank name, or no name match at all, leaves
+ * the pick exactly as it was.
  */
 export function selectPackageInfo(
   release: Release,
-  architectures?: readonly string[] | null
+  architectures?: readonly string[] | null,
+  installedPackageName?: string | null
 ): ReleasePackageSelection {
-  // Find the best matching asset.
-  let bestAsset: ReleaseAsset | null = null
-  for (const asset of release.assets) {
-    if (architectures != null && architectures.length > 0) {
-      for (const arch of architectures) {
-        if (matchesArchitecture(asset.name, arch)) {
-          bestAsset = asset
-          break
-        }
-      }
-    } else {
-      bestAsset = asset
-      break
-    }
-    if (bestAsset !== null) break
-  }
+  const wanted = installedPackageName?.trim().toLowerCase() ?? ''
+  const preferred =
+    wanted.length === 0
+      ? []
+      : release.assets.filter((asset) => asset.name.toLowerCase().includes(wanted))
 
-  if (bestAsset === null && release.assets.length > 0) {
-    bestAsset = release.assets[0]
-  }
+  const bestAsset =
+    pickAssetByArchitecture(preferred, architectures) ??
+    pickAssetByArchitecture(release.assets, architectures) ??
+    release.assets[0] ??
+    null
 
   return {
     packageName: bestAsset?.name ?? null,
     downloadUrl: bestAsset?.browserDownloadUrl ?? null,
     releaseDate: release.publishedAt?.toISOString() ?? null
   }
+}
+
+/**
+ * The first asset matching any requested architecture, or the first asset when
+ * no architecture filter is set. `null` means "no architecture match" so the
+ * caller decides the fallback — that keeps a preference subset from silently
+ * widening into the full asset list.
+ */
+function pickAssetByArchitecture(
+  assets: readonly ReleaseAsset[],
+  architectures?: readonly string[] | null
+): ReleaseAsset | null {
+  if (architectures == null || architectures.length === 0) return assets[0] ?? null
+  return (
+    assets.find((asset) => architectures.some((arch) => matchesArchitecture(asset.name, arch))) ??
+    null
+  )
 }
 
 /** The release's assets whose format the classifier recognises, as wire options. */

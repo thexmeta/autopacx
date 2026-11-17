@@ -13,7 +13,20 @@
  * - Prerelease suffixes compare chunk-by-chunk so `rc9 < rc10`.
  * - The numeric core is the first dotted numeric run, so `desktop-v2026.9.0`
  *   parses as `2026.9.0`.
+ * - Every numeric component counts, not just major.minor.patch, so
+ *   `26.10.5.57` is newer than `26.10.5.56`.
+ * - `-stable` / `-lts` are release channels, not prereleases: they do not
+ *   change which upstream version is newer.
  */
+
+/**
+ * Suffixes that name a release channel rather than a prerelease. A build
+ * tagged `26.10.5.57-stable` is the same upstream version as `26.10.5.57`.
+ */
+const RELEASE_CHANNEL_SUFFIXES = new Set(['stable', 'lts'])
+
+/** Number of components every parsed version carries, short ones zero-padded. */
+const MIN_VERSION_COMPONENTS = 4
 
 /**
  * Strips an npm package specifier prefix (`@scope/name@` or `name@`), a
@@ -62,9 +75,12 @@ export function isNewerVersion(newVersion: string, oldVersion: string): boolean 
   const newParts = parseVersion(newVersion)
   const oldParts = parseVersion(oldVersion)
 
-  for (let i = 0; i < 3; i++) {
-    if (newParts[i] > oldParts[i]) return true
-    if (newParts[i] < oldParts[i]) return false
+  const componentCount = Math.max(newParts.length, oldParts.length)
+  for (let i = 0; i < componentCount; i++) {
+    const newPart = newParts[i] ?? 0
+    const oldPart = oldParts[i] ?? 0
+    if (newPart > oldPart) return true
+    if (newPart < oldPart) return false
   }
 
   // Debian revisions (`1.0.0-1` vs `1.0.0-2`) only decide the comparison when
@@ -82,13 +98,18 @@ export function isNewerVersion(newVersion: string, oldVersion: string): boolean 
     if (newRevision < oldRevision) return false
   }
 
-  // If major.minor.patch are equal, check if one is a prerelease.
-  // A release version (no dash) is newer than a prerelease (has dash).
-  const newIsPrerelease = newVersion.includes('-')
-  const oldIsPrerelease = oldVersion.includes('-')
+  // If all numeric components are equal, check if one is a prerelease.
+  // A release version is newer than a prerelease.
+  const newIsPrerelease = isPrerelease(newVersion)
+  const oldIsPrerelease = isPrerelease(oldVersion)
 
   if (!newIsPrerelease && oldIsPrerelease) return true
   if (newIsPrerelease && !oldIsPrerelease) return false
+
+  // Neither side is a prerelease. Any remaining suffix is a release-channel
+  // label (`-stable`, `-lts`) describing the same upstream version, so
+  // neither side is newer.
+  if (!newIsPrerelease) return false
 
   // If both are prereleases, compare the suffixes chunk by chunk so that
   // `rc10` sorts after `rc9` instead of ordering lexicographically.
@@ -96,24 +117,41 @@ export function isNewerVersion(newVersion: string, oldVersion: string): boolean 
 }
 
 /**
- * Parses the numeric `major.minor.patch` part of [version] into exactly three
- * numbers.
+ * Parses every numeric component of the first dotted numeric run in
+ * [version], zero-padded to [MIN_VERSION_COMPONENTS].
+ *
+ * All components are kept, not just major.minor.patch: `26.10.5.57` and
+ * `26.10.5.56` differ only in the fourth component.
  *
  * The version core is the first dotted numeric run. Splitting at the first `-`
  * instead used to truncate inside a product prefix: `desktop-v2026.9.0` has its
  * dash at index 7, so the "numeric part" came out as `desktop`, every digit was
  * stripped, and the version parsed as `[0, 0, 0]`.
  */
-function parseVersion(version: string): [number, number, number] {
+export function parseVersion(version: string): number[] {
   const match = /\d+(?:\.\d+)*/.exec(version)
   const parts = (match?.[0] ?? '0').split('.').map((part) => {
     const parsed = Number.parseInt(part, 10)
     return Number.isNaN(parsed) ? 0 : parsed
   })
-  while (parts.length < 3) {
+  while (parts.length < MIN_VERSION_COMPONENTS) {
     parts.push(0)
   }
-  return [parts[0], parts[1], parts[2]]
+  return parts
+}
+
+/**
+ * Returns `true` when [version] carries a prerelease suffix (`-beta`, `-rc1`).
+ *
+ * A numeric Debian revision (`2.11.10-1`) and a release channel (`-stable`,
+ * `-lts`) are not prereleases: both describe a released upstream version.
+ */
+function isPrerelease(version: string): boolean {
+  const suffix = prereleaseSuffix(version)
+  if (suffix === '') return false
+  const channel = /^[A-Za-z]+/.exec(suffix)?.[0].toLowerCase()
+  if (channel != null && RELEASE_CHANNEL_SUFFIXES.has(channel)) return false
+  return true
 }
 
 /**

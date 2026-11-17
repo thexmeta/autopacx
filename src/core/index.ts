@@ -29,6 +29,7 @@ export type {
   BatchProgressEvent,
   BatchUpdateFailure,
   BatchUpdateResult,
+  DataChangedEvent,
   DebugLogResult,
   ExportResult,
   GetGithubReleaseAssetsInput,
@@ -66,7 +67,12 @@ export {
   findMatchingArchitectures
 } from './glob-pattern'
 
-export { normalizeVersion, looksLikeVersion, isNewerVersion } from './version'
+export { normalizeVersion, looksLikeVersion, parseVersion, isNewerVersion } from './version'
+
+// --- Direct artifact URLs ---------------------------------------------------
+
+export { isDirectArtifactUrl } from './direct-artifact'
+export type { DirectArtifactUrl } from './direct-artifact'
 
 // --- Tracked-item ordering / filtering -------------------------------------
 
