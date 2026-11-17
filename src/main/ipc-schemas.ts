@@ -183,7 +183,9 @@ export const AddAppArgsSchema = z.tuple([
       includePrerelease: z.boolean().optional(),
       launchCommand: z.string().nullable().optional(),
       packageName: z.string().nullable().optional(),
-      installType: InstallTypeSchema.nullable().optional()
+      installType: InstallTypeSchema.nullable().optional(),
+      // Destination of a raw-binary install; absent means the installer default.
+      targetPath: z.string().nullable().optional()
     })
     .superRefine(requireOwnerForGithub)
 ])

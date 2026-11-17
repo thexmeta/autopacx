@@ -4,9 +4,10 @@
 import { join } from 'node:path'
 import { app, BrowserWindow, safeStorage } from 'electron'
 import { APP_DISPLAY_NAME } from '@core/index'
-import { registerIpcHandlers, type IpcRegistrationDeps } from './ipc'
-import { createAppService } from './ipc-handlers'
+import { registerIpcHandlers, emitToWindow, type IpcRegistrationDeps } from './ipc'
+import { createAppService, createDebService } from './ipc-handlers'
 import { applySecurityPolicy } from './security'
+import { reconcileAtStartup, waitForRendererReady } from './startup-reconcile'
 import { JsonStore } from './store/json-store'
 import { migrateFromFlutter, resolveFlutterAppSupportDir } from './store/migrate'
 import { TokenStore } from './token-store'
@@ -22,6 +23,7 @@ import { PacstallRegistry } from './services/pacstall-registry'
 import { PacstallService } from './services/pacstall-service'
 import { GitHubReleaseSource, ReleaseSourceRegistry } from './services/release-source'
 import { SourceForgeReleaseSource } from './services/sourceforge-release-source'
+import { TrackedRepository } from './services/tracked-repository'
 import { createWebPreferences } from './window-config'
 
 /** Returns a non-empty string setting, or `undefined` for anything else. */
@@ -29,7 +31,7 @@ function optionalStringSetting(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value : undefined
 }
 
-function createWindow(deps: IpcRegistrationDeps): void {
+function createWindow(deps: IpcRegistrationDeps): BrowserWindow {
   const mainWindow = new BrowserWindow({
     width: 1380,
     height: 900,
@@ -56,6 +58,8 @@ function createWindow(deps: IpcRegistrationDeps): void {
   } else {
     void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
+
+  return mainWindow
 }
 
 void app.whenReady().then(async () => {
@@ -146,7 +150,10 @@ void app.whenReady().then(async () => {
   const pacstall = new PacstallService({
     registry: pacstallRegistry,
     appSupportDirectory,
-    debugLog
+    debugLog,
+    // The startup reconcile persists corrected versions, so the service needs
+    // the same tracked-package store the IPC handlers read.
+    repository: new TrackedRepository(store)
   })
 
   const deps: IpcRegistrationDeps = {
@@ -166,17 +173,21 @@ void app.whenReady().then(async () => {
     appVersion: app.getVersion()
   }
 
-  createWindow(deps)
+  const mainWindow = createWindow(deps)
 
-  // Reconcile every tracked app's install state against LOCAL evidence only
-  // (dpkg/which — no network), once per launch, so a stale "installed" row
+  // Correct every tracked collection against LOCAL evidence only (dpkg/which and
+  // pacstall's metadata — no network), once per launch, so a stale row
   // self-corrects without a manual Check. Fire-and-forget and guarded: a probe
-  // failure can never block startup.
-  void createAppService(deps)
-    .reconcileInstallState()
-    .catch((error) => {
-      console.error('Failed to reconcile install state at startup:', error)
-    })
+  // failure can never block startup, and the renderer is only told to refetch
+  // after its first load finished, because it subscribes to the event channel on
+  // mount and an event sent earlier would be lost.
+  void reconcileAtStartup({
+    apps: createAppService(deps),
+    debs: createDebService(deps),
+    pacstall,
+    rendererReady: waitForRendererReady(mainWindow.webContents),
+    emit: emitToWindow(mainWindow)
+  })
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

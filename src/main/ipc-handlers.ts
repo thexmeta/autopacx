@@ -181,6 +181,22 @@ export function createAppService(
 }
 
 /**
+ * Builds the deb service over the same dependencies the IPC handlers use, so
+ * the request handlers and the startup reconcile pass share one construction
+ * (and therefore one repository view of the store).
+ */
+export function createDebService(
+  deps: Pick<IpcDependencies, 'store' | 'database' | 'installer' | 'external'>
+): DebService {
+  return new DebService({
+    database: deps.database,
+    installer: deps.installer,
+    external: deps.external,
+    repo: new TrackedRepository(deps.store)
+  })
+}
+
+/**
  * Builds the handlers backing every IPC channel.
  *
  * Each handler validates its own arguments against its Zod request schema and
@@ -193,12 +209,7 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
 
   const repo = new TrackedRepository(store)
   const appService = createAppService(deps)
-  const debService = new DebService({
-    database: deps.database,
-    installer: deps.installer,
-    external: deps.external,
-    repo
-  })
+  const debService = createDebService(deps)
 
   /**
    * Wraps a single long-running operation so it emits a `starting` then a

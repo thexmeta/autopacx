@@ -2,6 +2,7 @@
 // Copyright (c) 2024 PlebOne
 
 import { execFileSync } from 'node:child_process'
+import { copyFileSync } from 'node:fs'
 import {
   chmod,
   copyFile,
@@ -30,6 +31,7 @@ import type {
   DownloadStreamedResponse,
   LaunchEnvironment
 } from './installer-service'
+import type { FixtureArchiveEntry, FixtureArchiveSpec } from '../../test/fixture-files'
 
 /**
  * Ported from `test/services/installer_service_test.dart` (41 tests) plus
@@ -86,6 +88,29 @@ async function makeElf(dest: string): Promise<string> {
   await copyFile('/usr/bin/true', dest)
   await chmod(dest, 0o755)
   return dest
+}
+
+/** One file the fixture archive should contain. */
+type ArchiveEntry = FixtureArchiveEntry
+
+/**
+ * Builds a real `.tar.gz`, `.zip` or plain `.tar` through the stubbed
+ * `execFileSync`: the stub writes the archive in-process and only forks the
+ * allowlisted compressor, so the suite still exercises real extraction without
+ * spawning `tar`/`zip` just to create the input.
+ */
+function makeArchive(
+  tmp: string,
+  name: string,
+  entries: readonly ArchiveEntry[],
+  format: 'tar.gz' | 'zip' = 'tar.gz'
+): string {
+  const spec: FixtureArchiveSpec =
+    format === 'zip' ? { kind: 'zip', entries } : { kind: 'tarball', format, entries }
+  const source = execFileSync('archive-fixture', [], { encoding: 'utf8', fixture: spec })
+  const archive = join(tmp, name)
+  copyFileSync(source, archive)
+  return archive
 }
 
 /** An independent BigInt implementation of FNV-1a 32-bit over UTF-16 code units. */
@@ -236,8 +261,9 @@ describe('InstallerService.installPackage binary', () => {
     await mkdir(binDir, { recursive: true })
     const tool = await makeElf(join(binDir, 'mytool'))
 
-    const archive = join(tmp, 'mytool.tar.gz')
-    execFileSync('tar', ['-czf', archive, '-C', build, 'bin'])
+    const archive = makeArchive(tmp, 'mytool.tar.gz', [
+      { path: 'bin/mytool', content: await readFile(tool), mode: 0o755 }
+    ])
 
     const outDir = join(tmp, 'out')
     await mkdir(outDir)
@@ -276,8 +302,12 @@ describe('InstallerService.installPackage binary', () => {
     await mkdir(build)
     const tool = await makeElf(join(build, 'mytool'))
 
-    const archive = join(tmp, 'mytool.zip')
-    execFileSync('zip', ['-q', '-r', archive, 'mytool'], { cwd: build })
+    const archive = makeArchive(
+      tmp,
+      'mytool.zip',
+      [{ path: 'mytool', content: await readFile(tool), mode: 0o755 }],
+      'zip'
+    )
 
     const outDir = join(tmp, 'zout')
     await mkdir(outDir)
@@ -324,8 +354,9 @@ describe('InstallerService.installPackage binary', () => {
     await writeFile(script, '#!/bin/sh\necho not-a-binary\n')
     await chmod(script, 0o755)
 
-    const archive = join(tmp, 'script.tar.gz')
-    execFileSync('tar', ['-czf', archive, '-C', build, 'mytool'])
+    const archive = makeArchive(tmp, 'script.tar.gz', [
+      { path: 'mytool', content: '#!/bin/sh\necho not-a-binary\n', mode: 0o755 }
+    ])
 
     const outDir = join(tmp, 'sout')
     await mkdir(outDir)
@@ -347,8 +378,10 @@ describe('InstallerService.installPackage binary', () => {
     await writeFile(join(build, 'pyproject.toml'), '[project]\nname = "mcp-server-analyzer"\n')
     await writeFile(join(pkgDir, '__main__.py'), 'print("hi")\n')
 
-    const archive = join(tmp, 'sdist.tar.gz')
-    execFileSync('tar', ['-czf', archive, '-C', build, '.'])
+    const archive = makeArchive(tmp, 'sdist.tar.gz', [
+      { path: 'pyproject.toml', content: '[project]\nname = "mcp-server-analyzer"\n' },
+      { path: 'src/mcp_server_analyzer/__main__.py', content: 'print("hi")\n' }
+    ])
 
     const outDir = join(tmp, 'pout')
     await mkdir(outDir)
@@ -369,8 +402,10 @@ describe('InstallerService.installPackage binary', () => {
     await writeFile(join(build, 'README'), 'R'.repeat(5000))
     const tool = await makeElf(join(build, 'mytool'))
 
-    const archive = join(tmp, 'app.tar.gz')
-    execFileSync('tar', ['-czf', archive, '-C', build, '.'])
+    const archive = makeArchive(tmp, 'app.tar.gz', [
+      { path: 'README', content: 'R'.repeat(5000) },
+      { path: 'mytool', content: await readFile(tool), mode: 0o755 }
+    ])
 
     const outDir = join(tmp, 'aout')
     await mkdir(outDir)
@@ -390,8 +425,11 @@ describe('InstallerService.installPackage binary', () => {
     await writeFile(join(build, 'libfoo.so'), 'L'.repeat(2000))
     const tool = await makeElf(join(build, 'mytool'))
 
-    const archive = join(tmp, 'app.tar.gz')
-    execFileSync('tar', ['-czf', archive, '-C', build, '.'])
+    const archive = makeArchive(tmp, 'app.tar.gz', [
+      { path: 'README', content: 'R'.repeat(5000) },
+      { path: 'libfoo.so', content: 'L'.repeat(2000) },
+      { path: 'mytool', content: await readFile(tool), mode: 0o755 }
+    ])
     const archive2 = join(tmp, 'app2.tar.gz')
     await copyFile(archive, archive2)
 
@@ -1150,7 +1188,9 @@ describe('InstallerService payload resolution (unified ladder)', () => {
       ]),
       executables: ['/opt/Cherry Studio/CherryStudio']
     })
-    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBe('/opt/Cherry Studio/CherryStudio')
+    await expect(service.resolveLaunchCommand(pkgApp())).resolves.toBe(
+      '/opt/Cherry Studio/CherryStudio'
+    )
   })
 
   it('returns the single executable shipped under /opt when the package has no desktop entry', async () => {
@@ -1175,9 +1215,9 @@ describe('InstallerService payload resolution (unified ladder)', () => {
       executables: [alpha, mytool],
       packageName: 'mytool'
     })
-    await expect(
-      service.resolveLaunchCommand(pkgApp({ packageName: 'mytool' }))
-    ).resolves.toBe(mytool)
+    await expect(service.resolveLaunchCommand(pkgApp({ packageName: 'mytool' }))).resolves.toBe(
+      mytool
+    )
 
     // The match ignores case and separators: `my-tool` still finds `MyTool`.
     const myTool = '/opt/App/MyTool'
@@ -1186,9 +1226,9 @@ describe('InstallerService payload resolution (unified ladder)', () => {
       executables: [alpha, myTool],
       packageName: 'my-tool'
     })
-    await expect(
-      separated.resolveLaunchCommand(pkgApp({ packageName: 'my-tool' }))
-    ).resolves.toBe(myTool)
+    await expect(separated.resolveLaunchCommand(pkgApp({ packageName: 'my-tool' }))).resolves.toBe(
+      myTool
+    )
   })
 
   it('ignores shared libraries, chrome-sandbox and bundle helpers under /opt', async () => {
@@ -1230,9 +1270,7 @@ describe('InstallerService payload resolution (unified ladder)', () => {
     // must not resolve that wrapper from PATH — it resolves the real payload.
     const service = payloadService({
       files: ['/usr/bin/realapp', '/usr/share/applications/realapp.desktop'],
-      desktopExec: new Map([
-        ['/usr/share/applications/realapp.desktop', 'env FOO=bar realapp %U']
-      ]),
+      desktopExec: new Map([['/usr/share/applications/realapp.desktop', 'env FOO=bar realapp %U']]),
       executables: ['/usr/bin/realapp'],
       onPath: { env: '/usr/bin/env' }
     })
@@ -1392,9 +1430,7 @@ describe('InstallerService.resolveLaunchCommand ladder (captured real data)', ()
       packageName: 'cherrystudio'
     })
 
-    await expect(service.resolveLaunchCommand(app)).resolves.toBe(
-      '/opt/Cherry Studio/CherryStudio'
-    )
+    await expect(service.resolveLaunchCommand(app)).resolves.toBe('/opt/Cherry Studio/CherryStudio')
   })
 
   it('resolves hermes-desktop with a NULL launchCommand from the real payload + Exec', async () => {
@@ -1489,7 +1525,11 @@ describe('InstallerService.resolveLaunchCommand ladder (captured real data)', ()
       await chmod(executable, 0o755)
 
       const service = new InstallerService()
-      const blocked = ladderApp({ repoName: 'mytool', displayName: 'My Tool', launchCommand: noexec })
+      const blocked = ladderApp({
+        repoName: 'mytool',
+        displayName: 'My Tool',
+        launchCommand: noexec
+      })
       const allowed = ladderApp({
         repoName: 'mytool',
         displayName: 'My Tool',
@@ -1675,7 +1715,10 @@ describe('InstallerService detached launch', () => {
 
   it('returns the stored command and never re-derives when it launches successfully', async () => {
     const packageFileList = vi.fn(async () => [])
-    const env: LaunchEnvironment = { ...pathEnvironment({ code: '/usr/bin/code' }), packageFileList }
+    const env: LaunchEnvironment = {
+      ...pathEnvironment({ code: '/usr/bin/code' }),
+      packageFileList
+    }
     const service = buildService('spawn', env)
 
     await expect(service.launchApp(appWith('code --no-sandbox', 'pkg'))).resolves.toBe(

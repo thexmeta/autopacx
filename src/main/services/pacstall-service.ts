@@ -9,7 +9,7 @@ import type { TrackedPacstallPackage } from '@core/models/tracked-pacstall-packa
 import { isNewerVersion, normalizeVersion } from '@core/version'
 import { AUTOPACX_HELPER_PATH, PACKAGE_NAME_PATTERN } from './privileged-helper'
 import type { HelperVerb } from './privileged-helper'
-import { runProcess as defaultRunProcess } from './process-runner'
+import { runProcess as defaultRunProcess, spawnInProcessSlot } from './process-runner'
 import type { ProcessResult, ProcessRunner } from './process-runner'
 import { defaultPrivilegedProcessRunner } from './installer-service'
 import type { AppSupportDirectory, DebugLog, PrivilegedProcessRunner } from './installer-service'
@@ -46,6 +46,13 @@ export const PACSTALL_BINARY_PATH = '/usr/bin/pacstall'
  */
 export const PACSTALL_METADATA_DIR = '/var/lib/pacstall/metadata'
 
+/**
+ * Maximum metadata probes in flight during one reconcile pass. Reads are cheap
+ * file opens, but the cap keeps a large tracked list from opening an unbounded
+ * number of descriptors at once (and mirrors the app/deb reconcile bound).
+ */
+export const RECONCILE_CONCURRENCY = 4
+
 export interface PacstallStatus {
   /** `/usr/bin/pacstall` exists. */
   readonly installed: boolean
@@ -55,6 +62,15 @@ export interface PacstallStatus {
   readonly path: string | null
   /** `which` resolved a different binary than the one the helper invokes. */
   readonly pathUnexpected: boolean
+}
+
+/**
+ * The subset of {@link TrackedRepository} the reconcile pass needs: the tracked
+ * rows to walk and the write that persists a corrected version.
+ */
+export interface PacstallTrackedRepositoryLike {
+  listPacstallPackages(): Promise<TrackedPacstallPackage[]>
+  updatePacstallPackage(pkg: TrackedPacstallPackage): Promise<void>
 }
 
 export interface PacstallServiceOptions {
@@ -78,6 +94,11 @@ export interface PacstallServiceOptions {
   readonly metadataDirectory?: string
   /** Launches a command detached; injectable so tests can record the argv. */
   readonly launchDetached?: (command: string) => Promise<void>
+  /**
+   * Tracked-package persistence for {@link PacstallService.reconcileInstalledVersions};
+   * omitted only by callers that never run a reconcile pass.
+   */
+  readonly repository?: PacstallTrackedRepositoryLike
 }
 
 function errorMessage(error: unknown): string {
@@ -98,18 +119,23 @@ async function fileExists(candidate: string): Promise<boolean> {
  * a chatty child cannot deadlock once a pipe buffer fills. The command string
  * is split into executable + arguments on whitespace (argv arrays only — never
  * a shell string).
+ *
+ * The spawn takes a slot in the process-wide child budget, released as soon as
+ * the child is spawned: a launched package outlives this call, so holding the
+ * slot until it exits would block every probe.
  */
-function defaultLaunchDetached(command: string): Promise<void> {
+async function defaultLaunchDetached(command: string): Promise<void> {
   const parts = command.trim().split(/\s+/)
   const executable = parts[0]
-  const child = spawn(executable, parts.slice(1), {
-    detached: true,
-    stdio: ['ignore', 'pipe', 'pipe']
-  })
+  const child = await spawnInProcessSlot(() =>
+    spawn(executable, parts.slice(1), {
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+  )
   child.stdout?.on('data', () => {})
   child.stderr?.on('data', () => {})
   child.unref()
-  return Promise.resolve()
 }
 
 /** Matches ANSI SGR colour escapes, e.g. the bold wrapper around `pacstall -V`. */
@@ -157,6 +183,7 @@ export class PacstallService {
   private readonly pacstallPath: string
   private readonly metadataDirectory: string
   private readonly launchDetached: (command: string) => Promise<void>
+  private readonly repository: PacstallTrackedRepositoryLike | null
 
   constructor(options: PacstallServiceOptions = {}) {
     this.registry =
@@ -169,6 +196,7 @@ export class PacstallService {
     this.pacstallPath = options.pacstallPath ?? PACSTALL_BINARY_PATH
     this.metadataDirectory = options.metadataDirectory ?? PACSTALL_METADATA_DIR
     this.launchDetached = options.launchDetached ?? defaultLaunchDetached
+    this.repository = options.repository ?? null
   }
 
   private async log(
@@ -278,6 +306,61 @@ export class PacstallService {
     }
 
     return 'unknown'
+  }
+
+  /**
+   * Re-reads the installed version of every tracked package from pacstall's
+   * LOCAL metadata and persists the ones that changed, with no network access.
+   *
+   * Probes run {@link RECONCILE_CONCURRENCY} at a time because they are
+   * independent file reads; persistence is sequential because
+   * `TrackedRepository.updatePacstallPackage` is a read-modify-write of the
+   * whole list, so overlapping writes would drop rows. A package that already
+   * records an `installedVersion` is not probed at all: the stored version is
+   * the evidence. `"unknown"` (no readable metadata) and an unchanged version
+   * both leave the row alone, so a reconcile pass never churns the store. A
+   * package whose probe or write fails is skipped — one bad row must not abort
+   * the rest of the pass.
+   *
+   * Throws when no repository was injected: silently skipping would leave every
+   * stored version stale, while the startup caller already guards the call.
+   */
+  async reconcileInstalledVersions(): Promise<void> {
+    const repository = this.repository
+    if (repository === null) {
+      throw new Error('PacstallService.reconcileInstalledVersions requires a repository')
+    }
+
+    const packages = await repository.listPacstallPackages()
+    const unknown = packages.filter((pkg) => pkg.installedVersion === null)
+    const probed: Array<string | null> = unknown.map(() => null)
+
+    let next = 0
+    const probe = async (): Promise<void> => {
+      while (next < unknown.length) {
+        const index = next
+        next += 1
+        try {
+          const version = await this.readInstalledVersion(unknown[index].name)
+          probed[index] = version === 'unknown' ? null : version
+        } catch {
+          // One unreadable row must not abort the reconcile of the rest.
+        }
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(RECONCILE_CONCURRENCY, unknown.length) }, probe)
+    )
+
+    for (const [index, version] of probed.entries()) {
+      const pkg = unknown[index]
+      if (version === null || pkg.installedVersion === version) continue
+      try {
+        await repository.updatePacstallPackage(pkg.copyWith({ installedVersion: version }))
+      } catch {
+        // A failed write leaves the row for the next pass; keep going.
+      }
+    }
   }
 
   /** The path `which pacstall` resolves, or `null` when it is not on PATH. */

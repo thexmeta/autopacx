@@ -23,6 +23,12 @@ export interface DebRemoteInfo {
   readonly fileSize: string | null
   /** Value of the `Last-Modified` header, or `null` when absent/unparseable. */
   readonly fileDate: Date | null
+  /**
+   * Final URL after following redirects, or `null` when the request was not
+   * redirected. A pinned URL that only redirects to a versioned file names the
+   * current build here, which is what an install must download.
+   */
+  readonly resolvedUrl: string | null
 }
 
 export interface DatabaseServiceOptions {
@@ -36,7 +42,43 @@ export interface DatabaseServiceOptions {
 
 /** The all-`null` result returned when a probe cannot derive anything. */
 function emptyDebRemoteInfo(): DebRemoteInfo {
-  return { version: null, fileSize: null, fileDate: null }
+  return { version: null, fileSize: null, fileDate: null, resolvedUrl: null }
+}
+
+/**
+ * Why [url] must not be used as a deb download target, or `null` when it may.
+ *
+ * The downloaded file is installed as root, so only an `https:` URL without
+ * embedded credentials is acceptable: plaintext lets the network rewrite the
+ * bytes, and user info would send a secret to whatever host the URL names.
+ */
+export function unsafeDebUrlReason(
+  url: string
+): 'unparseable' | 'non-HTTPS' | 'credentials' | null {
+  let uri: URL
+  try {
+    uri = new URL(url)
+  } catch {
+    return 'unparseable'
+  }
+  if (uri.protocol !== 'https:') return 'non-HTTPS'
+  if (uri.username !== '' || uri.password !== '') return 'credentials'
+  return null
+}
+
+/**
+ * The URL a redirect chain landed on, or `null` when the request stayed put or
+ * the target is unsafe.
+ *
+ * The HTTP client reports the final URL even when no redirect happened, so the
+ * requested URL is the signal for "nothing moved". The final URL itself is
+ * chosen by the remote host, so it is re-validated here rather than trusted:
+ * it becomes the persisted `packageUrl` and the root-installed download.
+ */
+function resolvedUrlFrom(requested: string, finalUrl: string): string | null {
+  if (finalUrl.length === 0 || finalUrl === requested) return null
+  if (unsafeDebUrlReason(finalUrl) !== null) return null
+  return finalUrl
 }
 
 function errorMessage(error: unknown): string {
@@ -99,9 +141,15 @@ export class DatabaseService {
           'DatabaseService',
           `Deb version check for ${url} returned ${response.status}`
         )
-        return { version: versionFromUrl(uri), fileSize: null, fileDate: null }
+        return {
+          version: versionFromUrl(uri),
+          fileSize: null,
+          fileDate: null,
+          resolvedUrl: resolvedUrlFrom(url, response.url)
+        }
       }
 
+      const resolvedUrl = resolvedUrlFrom(url, response.url)
       const fileSize = fileSizeFromResponse(response.headers)
       const fileDate = fileDateFromHeaders(response.headers, (lastModified) => {
         void this.debugLog(
@@ -119,17 +167,17 @@ export class DatabaseService {
         if (candidate.length === 0) continue
         const version = TrackedDebPackage.extractVersionFromFilename(candidate)
         if (version !== null) {
-          return { version, fileSize, fileDate }
+          return { version, fileSize, fileDate, resolvedUrl }
         }
       }
 
-      return { version: versionFromUrl(uri), fileSize, fileDate }
+      return { version: versionFromUrl(uri), fileSize, fileDate, resolvedUrl }
     } catch (error) {
       await this.debugLog(
         'DatabaseService',
         `Error fetching deb version for ${url}: ${errorMessage(error)}`
       )
-      return { version: versionFromUrl(uri), fileSize: null, fileDate: null }
+      return { version: versionFromUrl(uri), fileSize: null, fileDate: null, resolvedUrl: null }
     }
   }
 

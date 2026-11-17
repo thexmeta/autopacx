@@ -3,7 +3,13 @@
 
 import { ipcMain, type BrowserWindow } from 'electron'
 import { z } from 'zod'
-import { IPC_CHANNEL_PREFIX, IPC_EVENT_CHANNEL, IPC_METHODS, type IpcMethod } from '@core/api'
+import {
+  IPC_CHANNEL_PREFIX,
+  IPC_EVENT_CHANNEL,
+  IPC_METHODS,
+  type IpcEvent,
+  type IpcMethod
+} from '@core/api'
 import { createHandlers, type IpcDependencies } from './ipc-handlers'
 import {
   BatchDeleteSummarySchema,
@@ -34,6 +40,18 @@ import { isTrustedFrame, originOf } from './trusted'
 
 /** The dependencies a caller must supply; `emit` is bound to the window here. */
 export type IpcRegistrationDeps = Omit<IpcDependencies, 'emit'>
+
+/**
+ * Binds the event channel to [window]. An event for a destroyed window is
+ * dropped rather than sent, so no caller can touch a dead webContents.
+ */
+export function emitToWindow(window: BrowserWindow): (event: IpcEvent) => void {
+  return (event) => {
+    if (!window.isDestroyed()) {
+      window.webContents.send(IPC_EVENT_CHANNEL, event)
+    }
+  }
+}
 
 /**
  * Result schemas, keyed by method.
@@ -111,11 +129,7 @@ export function registerIpcHandlers(window: BrowserWindow, deps: IpcRegistration
 
   const handlers = createHandlers({
     ...deps,
-    emit: (event) => {
-      if (!window.isDestroyed()) {
-        window.webContents.send(IPC_EVENT_CHANNEL, event)
-      }
-    }
+    emit: emitToWindow(window)
   })
 
   for (const method of IPC_METHODS) {

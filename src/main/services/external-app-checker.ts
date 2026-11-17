@@ -4,7 +4,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { TrackedApp } from '@core/models/tracked-app'
 import type { TrackedDebPackage } from '@core/models/tracked-deb-package'
-import { runProcess, type ProcessRunner } from './process-runner'
+import { runProcess, withProcessSlot, type ProcessRunner } from './process-runner'
 import type { DebugLogSink } from './debug-logger'
 
 /** Resolves an app's externally installed version, or null when unknown. */
@@ -370,8 +370,17 @@ export class ExternalAppChecker {
    * Starts `cmd` with `args`, killing it after the kill timeout and giving up
    * after the exit timeout. Both output streams are drained so a chatty child
    * cannot deadlock; only stdout is parsed.
+   *
+   * The spawn is a child process like any other, so it waits for a slot in the
+   * shared concurrency budget rather than running on top of the probes already
+   * in flight.
    */
   private runWithTimeout(cmd: string, args: string[]): Promise<string | null> {
+    return withProcessSlot(() => this.spawnVersionProbe(cmd, args))
+  }
+
+  /** The `--version` / `-v` spawn itself; see {@link runWithTimeout}. */
+  private spawnVersionProbe(cmd: string, args: string[]): Promise<string | null> {
     return new Promise<string | null>((resolve) => {
       let child: ChildProcess
       try {

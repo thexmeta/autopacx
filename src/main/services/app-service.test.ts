@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { InstallType } from '@core/models/install-type'
 import { Release, ReleaseAsset } from '@core/models/release'
 import { TrackedApp } from '@core/models/tracked-app'
-import { AppService } from './app-service'
+import { AppService, RECONCILE_CONCURRENCY } from './app-service'
 import type { HttpClient, HttpResponse } from './http'
 import type { ExternalCheckerLike, GitHubLike, InstallerLike, TrackedStoreLike } from './ports'
 import { GitHubReleaseSource, ReleaseSourceRegistry } from './release-source'
@@ -87,9 +87,16 @@ function sfAdapter(): { source: SourceForgeReleaseSource; request: HttpClient['r
   return { source, request }
 }
 
-function makeService(init: { apps?: TrackedApp[]; sourceforge?: ReleaseSource } = {}) {
+function makeService(
+  init: { apps?: TrackedApp[]; sourceforge?: ReleaseSource; writeDelayMs?: number } = {}
+) {
   let apps = [...(init.apps ?? [])]
   const writeApps = vi.fn(async (next: readonly TrackedApp[]) => {
+    // The real repository is a read-modify-write of the whole list, so a write
+    // delay widens the window in which concurrent writes would lose a row.
+    if (init.writeDelayMs !== undefined) {
+      await new Promise((resolve) => setTimeout(resolve, init.writeDelayMs))
+    }
     apps = [...next]
   })
   const store: TrackedStoreLike = {
@@ -385,6 +392,33 @@ describe('AppService.install', () => {
     expect(h.github.getLatestReleaseWithPackageInfo).toHaveBeenCalled()
     expect(h.github.getLatestRelease).not.toHaveBeenCalled()
   })
+
+  it('hands the installed package name to the auto-pick', async () => {
+    const app = trackedApp({ packageName: 'clickhouse-server' })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'clickhouse-server_26.10.5.57_amd64.deb',
+      downloadUrl: 'https://example.com/server.deb',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.deb)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/server.deb')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: null,
+      packageName: 'clickhouse-server'
+    })
+
+    await h.service.install(app, {})
+
+    expect(h.github.getLatestReleaseWithPackageInfo).toHaveBeenCalledWith('owner', 'repo', {
+      assetFilterPattern: null,
+      tagPrefix: null,
+      architectures: [],
+      includePrerelease: false,
+      installedPackageName: 'clickhouse-server'
+    })
+  })
 })
 
 describe('AppService.install targetPath precedence', () => {
@@ -463,6 +497,46 @@ describe('AppService.install targetPath precedence', () => {
       targetPath: null,
       binaryName: null
     })
+  })
+
+  it('persists the explicit option as the app targetPath', async () => {
+    const h = makeService({ apps: [trackedApp({ targetPath: '/opt/stored' })] })
+    primeInstall(h)
+
+    const updated = await h.service.install(trackedApp({ targetPath: '/opt/stored' }), {
+      targetPath: '/opt/option'
+    })
+
+    expect(updated.targetPath).toBe('/opt/option')
+    expect(h.getApps()[0]?.targetPath).toBe('/opt/option')
+  })
+
+  it('keeps the stored targetPath when no option is given', async () => {
+    const h = makeService({ apps: [trackedApp({ targetPath: '/opt/stored' })] })
+    primeInstall(h)
+
+    const updated = await h.service.install(trackedApp({ targetPath: '/opt/stored' }), {})
+
+    expect(updated.targetPath).toBe('/opt/stored')
+    expect(h.getApps()[0]?.targetPath).toBe('/opt/stored')
+  })
+
+  it('persists null when neither option nor stored target is set', async () => {
+    const h = makeService({ apps: [trackedApp()] })
+    primeInstall(h)
+
+    const updated = await h.service.install(trackedApp(), {})
+
+    expect(updated.targetPath).toBeNull()
+  })
+
+  it('normalises an empty-string stored target to null on install', async () => {
+    const h = makeService({ apps: [trackedApp({ targetPath: '' })] })
+    primeInstall(h)
+
+    const updated = await h.service.install(trackedApp({ targetPath: '' }), {})
+
+    expect(updated.targetPath).toBeNull()
   })
 })
 
@@ -1123,6 +1197,208 @@ describe('AppService.reconcileInstallState', () => {
   })
 })
 
+describe('AppService.reconcileInstallState version derivation', () => {
+  it('derives and persists the version of a verified row whose version is unknown', async () => {
+    const app = trackedApp({
+      id: 1,
+      installedVersion: null,
+      packageName: 'app-pkg',
+      launchCommand: 'app'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('app')
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue('2.4.1')
+
+    await h.service.reconcileInstallState()
+
+    expect(h.external.getExternalVersion).toHaveBeenCalledWith(app)
+    expect(h.getApps()[0]?.installedVersion).toBe('2.4.1')
+  })
+
+  it('does not probe or rewrite a verified row that already records a version', async () => {
+    const app = trackedApp({
+      id: 1,
+      installedVersion: '1.9.0',
+      packageName: 'app-pkg',
+      launchCommand: 'app'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('app')
+
+    await h.service.reconcileInstallState()
+
+    // A stored version is the evidence; re-probing it is what fanned the
+    // dpkg-query processes out at startup.
+    expect(h.external.getExternalVersion).not.toHaveBeenCalled()
+    expect(h.getApps()[0]?.installedVersion).toBe('1.9.0')
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('keeps the stored version of an AppImage row the probe cannot re-derive', async () => {
+    // An AppImage lives off PATH at its own path and owns no package, so
+    // `getExternalVersion` can never re-derive it. The resolving absolute
+    // command is the install evidence, so the stored version must survive.
+    const app = trackedApp({
+      id: 1,
+      displayName: 'MyApp',
+      installedVersion: 'v1.2.3',
+      launchCommand: '/opt/appimages/MyApp-1.2.3.AppImage',
+      packageName: null
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('/opt/appimages/MyApp-1.2.3.AppImage')
+
+    await h.service.reconcileInstallState()
+
+    const stored = h.getApps()[0]
+    expect(stored?.installedVersion).toBe('v1.2.3')
+    expect(stored?.launchCommand).toBe('/opt/appimages/MyApp-1.2.3.AppImage')
+    expect(h.external.getExternalVersion).not.toHaveBeenCalled()
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('leaves the version unknown when the probe finds nothing, keeping the row installed', async () => {
+    const app = trackedApp({
+      id: 1,
+      installedVersion: null,
+      packageName: 'app-pkg',
+      launchCommand: 'app'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('app')
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue(null)
+
+    await h.service.reconcileInstallState()
+
+    const stored = h.getApps()[0]
+    expect(stored?.installedVersion).toBeNull()
+    expect(stored?.packageName).toBe('app-pkg')
+    expect(stored?.launchCommand).toBe('app')
+    // Nothing changed, so nothing is written: a pass must not churn the store.
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('persists the detected package and launch command alongside the version', async () => {
+    const app = trackedApp({
+      id: 1,
+      installedVersion: null,
+      packageName: null,
+      launchCommand: null
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('detected-pkg')
+    vi.mocked(h.resolveLaunchCommand).mockImplementation(async (candidate) =>
+      candidate.packageName === 'detected-pkg' ? '/usr/bin/app' : null
+    )
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue('3.0.0')
+
+    await h.service.reconcileInstallState()
+
+    // The version is derived from the SAME package the launch resolution detected.
+    const probed = vi.mocked(h.external.getExternalVersion).mock.calls[0]?.[0]
+    expect(probed?.packageName).toBe('detected-pkg')
+    const stored = h.getApps()[0]
+    expect(stored?.packageName).toBe('detected-pkg')
+    expect(stored?.launchCommand).toBe('/usr/bin/app')
+    expect(stored?.installedVersion).toBe('3.0.0')
+  })
+
+  it('isolates a failing app and still reconciles the rest', async () => {
+    const apps = [1, 2, 3].map((id) =>
+      trackedApp({
+        id,
+        displayName: `App ${id}`,
+        installedVersion: null,
+        packageName: `pkg${id}`,
+        launchCommand: `app${id}`
+      })
+    )
+    const h = makeService({ apps })
+    vi.mocked(h.resolveLaunchCommand).mockImplementation(async (candidate) => {
+      if (candidate.id === 2) throw new Error('launch ladder exploded')
+      return `app${candidate.id}`
+    })
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue('1.0.0')
+
+    await h.service.reconcileInstallState()
+
+    const stored = h.getApps()
+    expect(stored.find((app) => app.id === 1)?.installedVersion).toBe('1.0.0')
+    expect(stored.find((app) => app.id === 2)?.installedVersion).toBeNull()
+    expect(stored.find((app) => app.id === 2)?.packageName).toBe('pkg2')
+    expect(stored.find((app) => app.id === 3)?.installedVersion).toBe('1.0.0')
+  })
+
+  it('persists both rows when two updates interleave', async () => {
+    const apps = [
+      trackedApp({ id: 1, installedVersion: null, packageName: 'pkg1', launchCommand: 'app1' }),
+      trackedApp({ id: 2, installedVersion: null, packageName: 'pkg2', launchCommand: 'app2' })
+    ]
+    // The real repository is a read-modify-write of the whole list; the write
+    // delay widens the window so concurrent persistence would lose a row.
+    const h = makeService({ apps, writeDelayMs: 5 })
+    vi.mocked(h.resolveLaunchCommand).mockImplementation(async (candidate) => `app${candidate.id}`)
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue('1.0.0')
+
+    await h.service.reconcileInstallState()
+
+    const stored = h.getApps()
+    expect(stored.find((app) => app.id === 1)?.installedVersion).toBe('1.0.0')
+    expect(stored.find((app) => app.id === 2)?.installedVersion).toBe('1.0.0')
+  })
+
+  it(`never probes more than ${RECONCILE_CONCURRENCY} rows at once`, async () => {
+    const total = RECONCILE_CONCURRENCY * 2 + 2
+    const apps = Array.from({ length: total }, (_unused, index) =>
+      trackedApp({
+        id: index + 1,
+        displayName: `App ${index + 1}`,
+        installedVersion: null,
+        packageName: `pkg${index + 1}`,
+        launchCommand: `app${index + 1}`
+      })
+    )
+    const h = makeService({ apps })
+    const releases: Array<() => void> = []
+    let inFlight = 0
+    let peak = 0
+    vi.mocked(h.resolveLaunchCommand).mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          inFlight += 1
+          peak = Math.max(peak, inFlight)
+          releases.push(() => {
+            inFlight -= 1
+            resolve('app')
+          })
+        })
+    )
+    vi.mocked(h.external.getExternalVersion).mockResolvedValue('1.0.0')
+
+    const pass = h.service.reconcileInstallState()
+
+    // The first window fills to the bound and waits there: an unbatched probe
+    // sequence would never reach it.
+    await vi.waitFor(() => expect(releases.length).toBe(RECONCILE_CONCURRENCY))
+    expect(peak).toBe(RECONCILE_CONCURRENCY)
+
+    for (let released = 0; released < total; released += 1) {
+      await vi.waitFor(() => expect(releases.length).toBeGreaterThan(0))
+      releases.shift()?.()
+    }
+    await pass
+
+    expect(h.external.getExternalVersion).toHaveBeenCalledTimes(total)
+    expect(peak).toBe(RECONCILE_CONCURRENCY)
+    expect(h.getApps().every((app) => app.installedVersion === '1.0.0')).toBe(true)
+  })
+
+  it('reconciles in windows of four probes', () => {
+    expect(RECONCILE_CONCURRENCY).toBe(4)
+  })
+})
+
 describe('AppService provider selection', () => {
   it('resolves a github app through the GitHub adapter (unchanged)', async () => {
     const h = makeService({ apps: [trackedApp()] })
@@ -1145,7 +1421,8 @@ describe('AppService provider selection', () => {
       assetFilterPattern: null,
       tagPrefix: null,
       architectures: [],
-      includePrerelease: false
+      includePrerelease: false,
+      installedPackageName: null
     })
     expect(h.installer.downloadFile).toHaveBeenCalledWith('https://example.com/app.deb', 'app.deb')
   })
@@ -1214,6 +1491,29 @@ describe('AppService.add / update / remove', () => {
     expect(id).toBe(5)
     const added = h.getApps().find((app) => app.repoName === 'new-repo')
     expect(added?.installType).toBe(InstallType.binary)
+  })
+
+  it('persists the requested targetPath', async () => {
+    const h = makeService()
+
+    await h.service.add({
+      repoOwner: 'owner',
+      repoName: 'binary-repo',
+      displayName: 'Binary',
+      targetPath: '/usr/local/bin/binary'
+    })
+
+    expect(h.getApps().find((app) => app.repoName === 'binary-repo')?.targetPath).toBe(
+      '/usr/local/bin/binary'
+    )
+  })
+
+  it('stores a null targetPath when the input omits it', async () => {
+    const h = makeService()
+
+    await h.service.add({ repoOwner: 'owner', repoName: 'plain', displayName: 'Plain' })
+
+    expect(h.getApps().find((app) => app.repoName === 'plain')?.targetPath).toBeNull()
   })
 
   it('defaults the provider to github when the input omits it', async () => {

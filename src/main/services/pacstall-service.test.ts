@@ -11,7 +11,10 @@ import { TrackedPacstallPackage } from '@core/models/tracked-pacstall-package'
 import { AUTOPACX_HELPER_PATH } from './privileged-helper'
 import type { ProcessResult, ProcessRunner } from './process-runner'
 import type { PacstallRegistryLike } from './pacstall-registry'
-import { PacstallService } from './pacstall-service'
+import { PacstallService, RECONCILE_CONCURRENCY } from './pacstall-service'
+import type { PacstallTrackedRepositoryLike } from './pacstall-service'
+import type { TrackedStoreLike } from './ports'
+import { TrackedRepository } from './tracked-repository'
 
 function trackedPackage(
   overrides: Partial<ConstructorParameters<typeof TrackedPacstallPackage>[0]> = {}
@@ -59,6 +62,7 @@ describe('PacstallService', () => {
       helperInstalled?: () => Promise<boolean>
       registry?: PacstallRegistryLike
       pacstallPath?: string
+      repository?: PacstallTrackedRepositoryLike
     } = {}
   ): PacstallService {
     return new PacstallService({
@@ -74,8 +78,45 @@ describe('PacstallService', () => {
       registry: options.registry,
       metadataDirectory,
       pacstallPath: options.pacstallPath,
+      repository: options.repository,
       debugLog: () => {}
     })
+  }
+
+  /**
+   * The real repository over an in-memory store: `updatePacstallPackage` is a
+   * read-modify-write of the whole list, so a lost update is reproduced here
+   * instead of being hidden by a map-like fake. A write delay widens the window.
+   */
+  function makeRepository(
+    packages: readonly TrackedPacstallPackage[],
+    options: { writeDelayMs?: number } = {}
+  ): {
+    repository: PacstallTrackedRepositoryLike
+    getPackages: () => TrackedPacstallPackage[]
+    getWrites: () => number
+  } {
+    let stored = [...packages]
+    let writes = 0
+    const store: TrackedStoreLike = {
+      readApps: async () => [],
+      writeApps: async () => undefined,
+      readDebPackages: async () => [],
+      writeDebPackages: async () => undefined,
+      readPacstallPackages: async () => [...stored],
+      writePacstallPackages: async (next) => {
+        if (options.writeDelayMs !== undefined) {
+          await new Promise((resolve) => setTimeout(resolve, options.writeDelayMs))
+        }
+        writes += 1
+        stored = [...next]
+      }
+    }
+    return {
+      repository: new TrackedRepository(store),
+      getPackages: () => stored,
+      getWrites: () => writes
+    }
   }
 
   describe('status', () => {
@@ -235,6 +276,137 @@ describe('PacstallService', () => {
       const service = makeService({ registry: registryReturning(info('0.12.0')) })
 
       expect(await service.checkUpdate(trackedPackage())).toBeNull()
+    })
+  })
+
+  describe('reconcileInstalledVersions', () => {
+    it('persists the metadata version and leaves unknown probes untouched', async () => {
+      await writeFile(join(metadataDirectory, 'neovim'), '_version="0.10.0-pacstall1"\n')
+      const h = makeRepository([
+        trackedPackage({ id: 1, installedVersion: null }),
+        trackedPackage({ id: 2, name: 'gone', installedVersion: '0.9.0' })
+      ])
+      const service = makeService({ repository: h.repository })
+
+      await service.reconcileInstalledVersions()
+
+      const packages = h.getPackages()
+      expect(packages.find((pkg) => pkg.id === 1)?.installedVersion).toBe('0.10.0-pacstall1')
+      expect(packages.find((pkg) => pkg.id === 2)?.installedVersion).toBe('0.9.0')
+    })
+
+    it('does not probe a package whose installed version is already known', async () => {
+      // Every probe reads the metadata directory; rows that already record a
+      // version need no read at all.
+      await writeFile(join(metadataDirectory, 'neovim'), '_version="0.11.0"\n')
+      const h = makeRepository([trackedPackage({ id: 1, installedVersion: '0.10.0' })])
+      const service = makeService({ repository: h.repository })
+      const readInstalledVersion = vi.spyOn(service, 'readInstalledVersion')
+
+      await service.reconcileInstalledVersions()
+
+      expect(readInstalledVersion).not.toHaveBeenCalled()
+      expect(h.getPackages()[0]?.installedVersion).toBe('0.10.0')
+      expect(h.getWrites()).toBe(0)
+    })
+
+    it('keeps reconciling the remaining packages when one probe throws', async () => {
+      await writeFile(join(metadataDirectory, 'a'), '_version="1.0.0"\n')
+      await writeFile(join(metadataDirectory, 'c'), '_version="3.0.0"\n')
+      const h = makeRepository([
+        trackedPackage({ id: 1, name: 'a', installedVersion: null }),
+        trackedPackage({ id: 2, name: 'boom', installedVersion: null }),
+        trackedPackage({ id: 3, name: 'c', installedVersion: null })
+      ])
+      const service = makeService({ repository: h.repository })
+      const readInstalledVersion = service.readInstalledVersion.bind(service)
+      vi.spyOn(service, 'readInstalledVersion').mockImplementation(async (name) => {
+        if (name === 'boom') throw new Error('metadata read exploded')
+        return readInstalledVersion(name)
+      })
+
+      await service.reconcileInstalledVersions()
+
+      const packages = h.getPackages()
+      expect(packages.find((pkg) => pkg.id === 1)?.installedVersion).toBe('1.0.0')
+      expect(packages.find((pkg) => pkg.id === 2)?.installedVersion).toBeNull()
+      expect(packages.find((pkg) => pkg.id === 3)?.installedVersion).toBe('3.0.0')
+    })
+
+    it('persists both rows when two package updates interleave', async () => {
+      await writeFile(join(metadataDirectory, 'a'), '_version="1.0.0"\n')
+      await writeFile(join(metadataDirectory, 'b'), '_version="2.0.0"\n')
+      const h = makeRepository(
+        [
+          trackedPackage({ id: 1, name: 'a', installedVersion: null }),
+          trackedPackage({ id: 2, name: 'b', installedVersion: null })
+        ],
+        { writeDelayMs: 5 }
+      )
+      const service = makeService({ repository: h.repository })
+
+      await service.reconcileInstalledVersions()
+
+      const packages = h.getPackages()
+      expect(packages.find((pkg) => pkg.id === 1)?.installedVersion).toBe('1.0.0')
+      expect(packages.find((pkg) => pkg.id === 2)?.installedVersion).toBe('2.0.0')
+    })
+
+    it('does not rewrite a row whose stored version already matches', async () => {
+      await writeFile(join(metadataDirectory, 'neovim'), '_version="0.10.0"\n')
+      const h = makeRepository([trackedPackage({ id: 1, installedVersion: '0.10.0' })])
+      const service = makeService({ repository: h.repository })
+
+      await service.reconcileInstalledVersions()
+
+      expect(h.getWrites()).toBe(0)
+    })
+
+    it(`never probes more than ${RECONCILE_CONCURRENCY} packages at once`, async () => {
+      const total = RECONCILE_CONCURRENCY * 2 + 2
+      const h = makeRepository(
+        Array.from({ length: total }, (_unused, index) =>
+          trackedPackage({ id: index + 1, name: `pkg${index + 1}`, installedVersion: null })
+        )
+      )
+      const service = makeService({ repository: h.repository })
+      const releases: Array<() => void> = []
+      let inFlight = 0
+      let peak = 0
+      vi.spyOn(service, 'readInstalledVersion').mockImplementation(
+        () =>
+          new Promise<string>((resolve) => {
+            inFlight += 1
+            peak = Math.max(peak, inFlight)
+            releases.push(() => {
+              inFlight -= 1
+              resolve('1.0.0')
+            })
+          })
+      )
+
+      const pass = service.reconcileInstalledVersions()
+
+      // The first window fills to the bound and waits there: an unbatched probe
+      // sequence would never reach it.
+      await vi.waitFor(() => expect(releases.length).toBe(RECONCILE_CONCURRENCY))
+      expect(peak).toBe(RECONCILE_CONCURRENCY)
+
+      for (let released = 0; released < total; released += 1) {
+        await vi.waitFor(() => expect(releases.length).toBeGreaterThan(0))
+        releases.shift()?.()
+      }
+      await pass
+
+      expect(service.readInstalledVersion).toHaveBeenCalledTimes(total)
+      expect(peak).toBe(RECONCILE_CONCURRENCY)
+      expect(h.getPackages().every((pkg) => pkg.installedVersion === '1.0.0')).toBe(true)
+    })
+
+    it('refuses to run without a repository instead of silently skipping', async () => {
+      const service = makeService()
+
+      await expect(service.reconcileInstalledVersions()).rejects.toThrow(/requires a repository/)
     })
   })
 })

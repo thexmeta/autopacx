@@ -213,6 +213,18 @@ describe('SourceForgeReleaseSource — shared filters', () => {
     expect(info?.releaseDate).toBe('2026-10-05T16:50:16.000Z')
   })
 
+  it('prefers the asset naming the installed package', async () => {
+    const client = stubResponse(200, feed(RELEASE_1_237_1_1_TAR, RELEASE_1_237_1_1_DEB)).client
+
+    const info = await sourceWith(client).getLatestReleaseWithPackageInfo(SF_REFERENCE, {
+      installedPackageName: 'cudatext_1.237'
+    })
+
+    // The tar.xz is first in the feed; only the installed-name preference can
+    // move the pick to the deb.
+    expect(info?.packageName).toBe('cudatext_1.237.1.1_amd64.deb')
+  })
+
   it('yields no release when no asset matches the requested architecture', async () => {
     const armOnly = item('/release/1.237.1.1/cudatext-linux-gtk2-arm64-1.237.1.1.tar.xz', {
       size: 4500000,

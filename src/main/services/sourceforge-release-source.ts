@@ -133,7 +133,10 @@ export class SourceForgeReleaseSource implements ReleaseSource {
     const release = await this.getLatestRelease(reference, options)
     if (release === null) return null
 
-    return { release, ...selectPackageInfo(release, options.architectures) }
+    return {
+      release,
+      ...selectPackageInfo(release, options.architectures, options.installedPackageName)
+    }
   }
 
   /**

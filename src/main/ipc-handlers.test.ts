@@ -9,6 +9,7 @@ import { TrackedApp } from '@core/models/tracked-app'
 import { TrackedDebPackage } from '@core/models/tracked-deb-package'
 import { TrackedPacstallPackage } from '@core/models/tracked-pacstall-package'
 import {
+  createDebService,
   createHandlers,
   maskSettings,
   SETTINGS_DEFAULTS,
@@ -386,7 +387,8 @@ describe('installApp', () => {
       assetFilterPattern: null,
       tagPrefix: null,
       architectures: [],
-      includePrerelease: false
+      includePrerelease: false,
+      installedPackageName: null
     })
     expect(h.installer.identifyAssetType).toHaveBeenCalledWith('app.deb', {
       app: expect.anything()
@@ -419,6 +421,12 @@ describe('installApp', () => {
 describe('installDeb', () => {
   it('downloads and installs the package, recording the derived version', async () => {
     const h = makeHarness({ debPackages: [trackedDeb({ name: 'thing' })] })
+    vi.mocked(h.database.fetchDebInfo).mockResolvedValue({
+      version: '1.2.3',
+      fileSize: null,
+      fileDate: null,
+      resolvedUrl: null
+    })
     vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/thing_1.2.3_amd64.deb')
     vi.mocked(h.installer.installPackage).mockResolvedValue({
       launchCommand: '/usr/bin/thing',
@@ -755,7 +763,8 @@ describe('checkDebUpdate', () => {
     vi.mocked(h.database.fetchDebInfo).mockResolvedValue({
       version: '2.0.0',
       fileSize: '123',
-      fileDate: new Date('2026-03-01T00:00:00Z')
+      fileDate: new Date('2026-03-01T00:00:00Z'),
+      resolvedUrl: null
     })
     vi.mocked(h.external.getExternalDebVersion).mockResolvedValue('1.0.0')
 
@@ -770,7 +779,8 @@ describe('checkDebUpdate', () => {
     vi.mocked(h.database.fetchDebInfo).mockResolvedValue({
       version: null,
       fileSize: null,
-      fileDate: null
+      fileDate: null,
+      resolvedUrl: null
     })
     vi.mocked(h.external.getExternalDebVersion).mockResolvedValue(null)
 
@@ -791,7 +801,8 @@ describe('checkAllUpdates', () => {
     vi.mocked(h.database.fetchDebInfo).mockResolvedValue({
       version: '2.0.0',
       fileSize: null,
-      fileDate: null
+      fileDate: null,
+      resolvedUrl: null
     })
     vi.mocked(h.external.getExternalDebVersion).mockResolvedValue('1.0.0')
 
@@ -846,7 +857,8 @@ describe('checkAllUpdates', () => {
     vi.mocked(h.database.fetchDebInfo).mockResolvedValue({
       version: null,
       fileSize: null,
-      fileDate: null
+      fileDate: null,
+      resolvedUrl: null
     })
     vi.mocked(h.external.getExternalDebVersion).mockResolvedValue(null)
 
@@ -928,6 +940,33 @@ describe('app CRUD', () => {
     expect(h.getApps().find((app) => app.repoName === 'plain')?.installType).toBeNull()
   })
 
+  it('addApp persists the requested targetPath', async () => {
+    const h = makeHarness()
+
+    await h.handlers.addApp([
+      {
+        repoOwner: 'owner',
+        repoName: 'binary-repo',
+        displayName: 'Binary',
+        targetPath: '/usr/local/bin/binary'
+      }
+    ])
+
+    expect(h.getApps().find((app) => app.repoName === 'binary-repo')?.targetPath).toBe(
+      '/usr/local/bin/binary'
+    )
+  })
+
+  it('addApp accepts a null targetPath and stores null', async () => {
+    const h = makeHarness()
+
+    await h.handlers.addApp([
+      { repoOwner: 'owner', repoName: 'plain', displayName: 'Plain', targetPath: null }
+    ])
+
+    expect(h.getApps().find((app) => app.repoName === 'plain')?.targetPath).toBeNull()
+  })
+
   it('round-trips a sourceforge provider through addApp and getApps', async () => {
     const h = makeHarness()
 
@@ -980,7 +1019,8 @@ describe('deb CRUD', () => {
     vi.mocked(h.database.fetchDebInfo).mockResolvedValue({
       version: '1.0.0',
       fileSize: '99',
-      fileDate: new Date('2026-01-01T00:00:00Z')
+      fileDate: new Date('2026-01-01T00:00:00Z'),
+      resolvedUrl: null
     })
 
     const id = await h.handlers.addDebPackage([
@@ -1313,7 +1353,12 @@ describe('getGithubReleaseAssets', () => {
   it('binds the owner-matching tracked app, not a same-named repo from another owner', async () => {
     // bob/tool is listed first; a request for alice/tool must not bind it.
     const bob = trackedApp({ id: 1, repoOwner: 'bob', repoName: 'tool', displayName: 'Bob Tool' })
-    const alice = trackedApp({ id: 2, repoOwner: 'alice', repoName: 'tool', displayName: 'Alice Tool' })
+    const alice = trackedApp({
+      id: 2,
+      repoOwner: 'alice',
+      repoName: 'tool',
+      displayName: 'Alice Tool'
+    })
     const h = makeHarness({ apps: [bob, alice] })
     vi.mocked(h.github.getGithubReleaseAssets).mockResolvedValue({
       tagName: null,
@@ -1563,5 +1608,24 @@ describe('maskSettings', () => {
   it('removes both token keys and adds the flag', () => {
     const masked = maskSettings({ theme: 'dark', github_token: 'a', github_token_enc: 'b' }, true)
     expect(masked).toEqual({ theme: 'dark', hasGithubToken: true })
+  })
+})
+
+// --- createDebService -------------------------------------------------------
+
+describe('createDebService', () => {
+  it('builds a deb service over the same tracked store the handlers use', async () => {
+    const h = makeHarness()
+    vi.mocked(h.database.fetchDebInfo).mockResolvedValue({
+      version: null,
+      fileSize: '1024',
+      fileDate: null,
+      resolvedUrl: null
+    })
+
+    const service = createDebService(h)
+    await service.add({ name: 'tool.deb', packageUrl: 'https://example.test/tool.deb' })
+
+    expect(h.getDebs().map((pkg) => pkg.name)).toEqual(['tool.deb'])
   })
 })

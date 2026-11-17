@@ -8,6 +8,7 @@ import {
   fileSizeFromResponse,
   filenameFromContentDisposition,
   filenameFromUrl,
+  unsafeDebUrlReason,
   versionFromUrl
 } from './database-service'
 import type { HttpClient, HttpRequestInit, HttpResponse } from './http'
@@ -93,6 +94,58 @@ describe('DatabaseService.fetchDebInfo', () => {
 
     expect(info.version).toBe('3.4.5')
     expect(info.fileSize).toBe('10')
+    // The followed redirect is the only place the current build's URL is known;
+    // install needs it to stop re-downloading a stale pinned URL.
+    expect(info.resolvedUrl).toBe('https://cdn.example.com/releases/tool_3.4.5_amd64.deb')
+  })
+
+  it('discards an http redirect target instead of persisting it', async () => {
+    const { client } = stubHttp(async () =>
+      response({
+        status: 200,
+        url: 'http://cdn.example.com/releases/tool_3.4.5_amd64.deb',
+        headers: { 'content-length': '10' }
+      })
+    )
+    const service = new DatabaseService({ httpClient: client })
+
+    const info = await service.fetchDebInfo('https://example.com/tool.deb')
+
+    // The resolved URL is persisted and later downloaded as root, so a
+    // plaintext downgrade must never leave the probe.
+    expect(info.resolvedUrl).toBeNull()
+    expect(info.version).toBe('3.4.5')
+  })
+
+  it('discards a redirect target that embeds credentials', async () => {
+    const { client } = stubHttp(async () =>
+      response({
+        status: 200,
+        url: 'https://user:secret@cdn.example.com/releases/tool_3.4.5_amd64.deb',
+        headers: { 'content-length': '10' }
+      })
+    )
+    const service = new DatabaseService({ httpClient: client })
+
+    const info = await service.fetchDebInfo('https://example.com/tool.deb')
+
+    expect(info.resolvedUrl).toBeNull()
+    expect(info.version).toBe('3.4.5')
+  })
+
+  it('keeps an https redirect target', async () => {
+    const { client } = stubHttp(async () =>
+      response({
+        status: 200,
+        url: 'https://cdn.example.com/releases/tool_3.4.5_amd64.deb',
+        headers: { 'content-length': '10' }
+      })
+    )
+    const service = new DatabaseService({ httpClient: client })
+
+    const info = await service.fetchDebInfo('https://example.com/tool.deb')
+
+    expect(info.resolvedUrl).toBe('https://cdn.example.com/releases/tool_3.4.5_amd64.deb')
   })
 
   it('derives the version from the Location header as a last resort', async () => {
@@ -120,6 +173,8 @@ describe('DatabaseService.fetchDebInfo', () => {
 
     expect(info.version).toBe('7.8.9')
     expect(info.fileSize).toBe('10')
+    // No redirect: nothing to re-point install at.
+    expect(info.resolvedUrl).toBeNull()
   })
 
   it('returns only the URL version when the probe answers 4xx/5xx', async () => {
@@ -139,7 +194,7 @@ describe('DatabaseService.fetchDebInfo', () => {
 
     const info = await service.fetchDebInfo('not a url')
 
-    expect(info).toEqual({ version: null, fileSize: null, fileDate: null })
+    expect(info).toEqual({ version: null, fileSize: null, fileDate: null, resolvedUrl: null })
     expect(request).not.toHaveBeenCalled()
   })
 
@@ -166,6 +221,20 @@ describe('DatabaseService.fetchDebInfo', () => {
 
     expect(info.version).toBe('2.0.0')
     expect(info.fileSize).toBeNull()
+  })
+})
+
+describe('unsafeDebUrlReason', () => {
+  it('accepts only a credential-free https URL', () => {
+    expect(unsafeDebUrlReason('https://example.com/app_1.0.0_amd64.deb')).toBeNull()
+    expect(unsafeDebUrlReason('http://example.com/app_1.0.0_amd64.deb')).toBe('non-HTTPS')
+    expect(unsafeDebUrlReason('ftp://example.com/app_1.0.0_amd64.deb')).toBe('non-HTTPS')
+    expect(unsafeDebUrlReason('/srv/local/app_1.0.0_amd64.deb')).toBe('unparseable')
+    expect(unsafeDebUrlReason('https://user:secret@example.com/app_1.0.0_amd64.deb')).toBe(
+      'credentials'
+    )
+    expect(unsafeDebUrlReason('https://user@example.com/app_1.0.0_amd64.deb')).toBe('credentials')
+    expect(unsafeDebUrlReason('not a url')).toBe('unparseable')
   })
 })
 

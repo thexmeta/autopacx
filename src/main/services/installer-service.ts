@@ -14,7 +14,7 @@ import type { TrackedDebPackage } from '@core/models/tracked-deb-package'
 import { InstallLocationResolver } from './install-location'
 import { AUTOPACX_HELPER_PATH } from './privileged-helper'
 import type { HelperVerb } from './privileged-helper'
-import { runProcess } from './process-runner'
+import { acquireProcessSlot, runProcess } from './process-runner'
 import type { ProcessResult } from './process-runner'
 
 /**
@@ -234,40 +234,54 @@ function defaultAppSupportDirectory(): Promise<string> {
  * Runs `executable` with an argv array — never a shell string — and collects
  * both output streams. Rejects on spawn failure, matching Dart's `Process.run`
  * throwing a `ProcessException` for a missing executable.
+ *
+ * The child holds a {@link MAX_CONCURRENT_PROCESSES} slot for its whole
+ * lifetime, so a `pkexec` install queues behind the probes instead of stacking
+ * on top of them at the memory peak.
  */
-export function defaultPrivilegedProcessRunner(
+export async function defaultPrivilegedProcessRunner(
   executable: string,
   args: readonly string[],
   options: PrivilegedRunOptions = {}
 ): Promise<ProcessResult> {
-  return new Promise<ProcessResult>((resolve, reject) => {
-    const child = spawn(executable, [...args], {
-      cwd: options.workingDirectory,
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
+  const lease = await acquireProcessSlot()
+  try {
+    return await new Promise<ProcessResult>((resolve, reject) => {
+      const child = spawn(executable, [...args], {
+        cwd: options.workingDirectory,
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
 
-    const stdout: Buffer[] = []
-    const stderr: Buffer[] = []
-    let settled = false
+      const stdout: Buffer[] = []
+      const stderr: Buffer[] = []
+      let settled = false
 
-    child.stdout?.on('data', (chunk: Buffer) => stdout.push(chunk))
-    child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk))
+      child.stdout?.on('data', (chunk: Buffer) => stdout.push(chunk))
+      child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk))
 
-    child.once('error', (error) => {
-      if (settled) return
-      settled = true
-      reject(error)
-    })
-    child.once('close', (code) => {
-      if (settled) return
-      settled = true
-      resolve({
-        exitCode: code ?? -1,
-        stdout: Buffer.concat(stdout).toString('utf8'),
-        stderr: Buffer.concat(stderr).toString('utf8')
+      child.once('error', (error) => {
+        if (settled) return
+        settled = true
+        lease.release()
+        reject(error)
+      })
+      child.once('close', (code) => {
+        if (settled) return
+        settled = true
+        lease.release()
+        resolve({
+          exitCode: code ?? -1,
+          stdout: Buffer.concat(stdout).toString('utf8'),
+          stderr: Buffer.concat(stderr).toString('utf8')
+        })
       })
     })
-  })
+  } catch (error) {
+    // A synchronous spawn throw never reaches an event, so nothing else would
+    // free the slot; releasing before rethrowing keeps later calls unblocked.
+    lease.release()
+    throw error
+  }
 }
 
 /** Wraps Node's global `fetch` into the streaming download contract. */
@@ -340,14 +354,13 @@ function whenStdioEnded(stream: NodeJS.ReadableStream | null | undefined): Promi
       return
     }
     let done = false
-    let timer: ReturnType<typeof setTimeout>
     const finish = (): void => {
       if (done) return
       done = true
       clearTimeout(timer)
       resolve()
     }
-    timer = setTimeout(finish, 200)
+    const timer: ReturnType<typeof setTimeout> = setTimeout(finish, 200)
     stream.on('end', finish)
     stream.on('close', finish)
     stream.on('error', finish)
@@ -1346,9 +1359,7 @@ export class InstallerService {
     }
 
     const packageName =
-      app.packageName != null && app.packageName.trim().length > 0
-        ? app.packageName.trim()
-        : null
+      app.packageName != null && app.packageName.trim().length > 0 ? app.packageName.trim() : null
     return this.resolvePackageCommand(packageName, app)
   }
 
@@ -1458,7 +1469,10 @@ export class InstallerService {
     if (candidates.length === 1) return candidates[0]
 
     const wanted = new Set<string>()
-    const hints = app != null ? [packageName, app.repoName, app.displayName.split(/\s+/)[0] ?? ''] : [packageName]
+    const hints =
+      app != null
+        ? [packageName, app.repoName, app.displayName.split(/\s+/)[0] ?? '']
+        : [packageName]
     for (const value of hints) {
       const normalized = normalizeExecutableName(value)
       if (normalized.length > 0) wanted.add(normalized)
@@ -1543,8 +1557,8 @@ export class InstallerService {
    * A launch command may be a bare executable path that itself contains spaces
    * (e.g. `/opt/My App/bin/app`), or a command with arguments (e.g.
    * `code --no-sandbox`). Splitting on whitespace would corrupt the former, so
-   * the whole string is used verbatim when it resolves to an existing
-   * EXECUTABLE file (X_OK); otherwise it is split into executable + arguments.
+   * the whole string is used verbatim when the launch environment reports it as
+   * an executable file; otherwise it is split into executable + arguments.
    * Both output streams are drained so a chatty child cannot deadlock once the
    * pipe buffer fills up, and stderr is kept so a fast failure can report why.
    *
@@ -1561,7 +1575,7 @@ export class InstallerService {
     }
     let executable: string
     let args: string[]
-    if (await isExecutableFile(trimmed)) {
+    if (await this.launchEnvironment.isExecutable(trimmed)) {
       executable = trimmed
       args = []
     } else {

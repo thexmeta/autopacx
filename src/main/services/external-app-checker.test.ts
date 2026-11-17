@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TrackedApp } from '@core/models/tracked-app'
 import { ExternalAppChecker } from './external-app-checker'
+import { readProbeLedger } from '../../test/probe-stub'
 import type { ProcessResult, ProcessRunner } from './process-runner'
 
 /**
@@ -116,15 +117,14 @@ describe('ExternalAppChecker.extractVersion', () => {
 describe('ExternalAppChecker.getExternalVersion', () => {
   let tempDir: string
   let scriptPath: string
-  let markerPath: string
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'ext-app-checker-test-'))
     scriptPath = join(tempDir, 'linsticky')
-    markerPath = join(tempDir, 'launched.marker')
-    // A launcher that discards its arguments and starts a GUI. Writing the
-    // marker is the observable side effect of it being run.
-    await writeFile(scriptPath, `#!/bin/sh\ntouch "${markerPath}"\n`)
+    // Stands in for a launcher that discards its arguments and starts a GUI.
+    // The global spawn stub never runs it, so the call log below — not a side
+    // effect of running it — is what proves whether it was reached.
+    await writeFile(scriptPath, '#!/bin/sh\nexit 0\n')
     await chmod(scriptPath, 0o755)
   })
 
@@ -162,7 +162,7 @@ describe('ExternalAppChecker.getExternalVersion', () => {
 
     expect(version).toBe('2.0.3')
     // The launcher must not be executed by the version probe.
-    await expect(fileExists(markerPath)).resolves.toBe(false)
+    expect(spawnAttemptsFor(scriptPath)).toEqual([])
   })
 
   it('falls back to rpm when no dpkg package owns the binary', async () => {
@@ -178,7 +178,7 @@ describe('ExternalAppChecker.getExternalVersion', () => {
     const version = await checker.getExternalVersion(probeApp())
 
     expect(version).toBe('2.0.3')
-    await expect(fileExists(markerPath)).resolves.toBe(false)
+    expect(spawnAttemptsFor(scriptPath)).toEqual([])
   })
 
   it('falls back to rpm when dpkg -S names an owner with no version', async () => {
@@ -195,7 +195,7 @@ describe('ExternalAppChecker.getExternalVersion', () => {
     const version = await checker.getExternalVersion(probeApp())
 
     expect(version).toBe('2.0.3')
-    await expect(fileExists(markerPath)).resolves.toBe(false)
+    expect(spawnAttemptsFor(scriptPath)).toEqual([])
   })
 
   it('returns the raw rpm output when it holds no parseable version', async () => {
@@ -210,7 +210,7 @@ describe('ExternalAppChecker.getExternalVersion', () => {
     const version = await checker.getExternalVersion(probeApp())
 
     expect(version).toBe('unknown')
-    await expect(fileExists(markerPath)).resolves.toBe(false)
+    expect(spawnAttemptsFor(scriptPath)).toEqual([])
   })
 
   it('still executes the binary when no package owns it', async () => {
@@ -220,10 +220,11 @@ describe('ExternalAppChecker.getExternalVersion', () => {
 
     const version = await checker.getExternalVersion(probeApp())
 
-    // The canary prints nothing, so no version is discoverable...
+    // The runner answers nothing for the version probe, so no version is
+    // discoverable...
     expect(version).toBeNull()
-    // ...but the marker proves the --version probe still ran.
-    await expect(fileExists(markerPath)).resolves.toBe(true)
+    // ...but the call log proves the --version / -v ladder still ran.
+    expect(spawnAttemptsFor(scriptPath)).toEqual([['--version'], ['-v']])
   })
 
   it('waits out a slow package lookup instead of executing the binary', async () => {
@@ -247,7 +248,7 @@ describe('ExternalAppChecker.getExternalVersion', () => {
     const version = await checker.getExternalVersion(probeApp())
 
     expect(version).toBe('2.0.3')
-    await expect(fileExists(markerPath)).resolves.toBe(false)
+    expect(spawnAttemptsFor(scriptPath)).toEqual([])
   })
 
   it('passes dpkg -S and rpm -qf exact argv arrays', async () => {
@@ -466,13 +467,16 @@ describe('ExternalAppChecker identity-only attribution', () => {
   })
 })
 
-/** Node's `fs.access` equivalent for a boolean existence check. */
-async function fileExists(filePath: string): Promise<boolean> {
-  const { access } = await import('node:fs/promises')
-  try {
-    await access(filePath)
-    return true
-  } catch {
-    return false
-  }
+/**
+ * Spawn attempts for `executable`, read from the call log the global test spawn
+ * stub writes (`src/test/setup-process-runner.ts`).
+ *
+ * No real child can run in this environment, so a marker file created by the
+ * binary would never appear. These attempts are the falsifiable record of
+ * whether the `--version` / `-v` ladder ran.
+ */
+function spawnAttemptsFor(executable: string): ReadonlyArray<readonly string[]> {
+  return readProbeLedger()
+    .filter((entry) => entry.executable === executable)
+    .map((entry) => [...entry.args])
 }

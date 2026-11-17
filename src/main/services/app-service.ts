@@ -23,6 +23,15 @@ export interface AppServiceDeps {
 }
 
 /**
+ * Probes in flight at once during an install-state reconcile.
+ *
+ * Each probe spawns local `dpkg-query` / `dpkg -S` / `which` processes, so the
+ * pass is windowed rather than unbounded — the startup reconcile is one of the
+ * paths that fanned those processes out (see the OOM diagnosis).
+ */
+export const RECONCILE_CONCURRENCY = 4
+
+/**
  * Orchestrates tracked-app installs, update checks and CRUD.
  *
  * Extracted from the IPC handlers so the transport layer only validates its
@@ -84,7 +93,11 @@ export class AppService {
         assetFilterPattern: app.assetFilterPattern,
         tagPrefix: app.tagPrefix,
         architectures: app.architectures,
-        includePrerelease: app.includePrerelease
+        includePrerelease: app.includePrerelease,
+        // Keep an already-installed package on its own asset: without this the
+        // auto-pick takes the alphabetically first asset, so a ClickHouse server
+        // install would be "upgraded" with a clickhouse-client deb.
+        installedPackageName: app.packageName
       })
       if (info === null || info.packageName === null || info.downloadUrl === null) {
         throw new Error(`No installable asset found for ${app.displayName}`)
@@ -111,6 +124,7 @@ export class AppService {
       installType: type,
       launchCommand: result.launchCommand,
       packageName: result.packageName,
+      targetPath,
       latestReleaseDate: publishedAt ?? app.latestReleaseDate,
       lastChecked: new Date()
     })
@@ -312,54 +326,107 @@ export class AppService {
   }
 
   /**
-   * Persists the cleared install state for a row whose install is not
-   * verifiable on this system: every install-derived field a removed install
-   * leaves behind is nulled and `lastChecked` refreshed, so a Launch/Uninstall
-   * attempt (or the startup reconcile) self-corrects the row instead of only
-   * reporting the error.
+   * The cleared install state for a row whose install is not verifiable on this
+   * system: every install-derived field a removed install leaves behind is
+   * nulled and `lastChecked` refreshed, so a Launch/Uninstall attempt (or the
+   * startup reconcile) self-corrects the row instead of only reporting the
+   * error.
    *
-   * A row that is already clear is left untouched, so a tracked-but-never-
-   * installed app never churns the store on every reconcile pass.
+   * Null for a row that is already clear, so a tracked-but-never-installed app
+   * never churns the store on every reconcile pass.
    */
-  private async clearInstallState(app: TrackedApp): Promise<void> {
+  private clearedApp(app: TrackedApp): TrackedApp | null {
     if (
       app.installedVersion === null &&
       app.installType === null &&
       app.launchCommand === null &&
       app.packageName === null
     ) {
-      return
+      return null
     }
-    const updated = app.copyWith({
+    return app.copyWith({
       installedVersion: null,
       installType: null,
       launchCommand: null,
       packageName: null,
       lastChecked: new Date()
     })
-    await this.deps.repo.updateApp(updated)
+  }
+
+  /** Persists the cleared install state for a row that no longer verifies. */
+  private async clearInstallState(app: TrackedApp): Promise<void> {
+    const cleared = this.clearedApp(app)
+    if (cleared === null) return
+    await this.deps.repo.updateApp(cleared)
   }
 
   /**
    * Reconciles every tracked app's persisted install state against LOCAL
-   * evidence only — the launch ladder and dpkg via {@link verifyInstall} — with
+   * evidence only — the launch ladder and dpkg via {@link probeInstall} — with
    * no network access.
    *
    * An install that no longer verifies on this system has its install-derived
-   * state cleared and persisted, so a stale "installed" row self-corrects on
-   * the next launch instead of waiting for a manual Check; a genuinely
-   * installed app is left untouched. A per-app failure is isolated so one bad
-   * row cannot abort the pass, and the whole pass is best-effort so it can
-   * never block startup.
+   * state cleared (see {@link clearedApp}). A verified row whose
+   * `installedVersion` is still unknown gets it derived from
+   * {@link ExternalCheckerLike.getExternalVersion} and persisted, together with
+   * the package and command the probe detected, so a row adopted from the OS
+   * fills itself in. A stored version is never re-probed — it IS the evidence,
+   * and re-probing every row is what fanned `dpkg-query` out at startup — while
+   * a probe that finds nothing (an AppImage, a bare binary off PATH) keeps the
+   * stored version so the row stays installed.
+   *
+   * Probes run in windows of {@link RECONCILE_CONCURRENCY}, then persistence
+   * runs strictly one row at a time because `TrackedRepository.updateApp` is a
+   * read-modify-write of the whole list, so concurrent writes would lose each
+   * other's rows. A per-app failure is isolated so one bad row cannot abort the
+   * pass, and the whole pass is best-effort so it can never block startup.
    */
   async reconcileInstallState(): Promise<void> {
-    for (const app of await this.deps.repo.listApps()) {
-      try {
-        const { verified } = await this.verifyInstall(app)
-        if (!verified) await this.clearInstallState(app)
-      } catch {
-        // One unverifiable row must not abort the reconcile of the rest.
+    const apps = await this.deps.repo.listApps()
+    for (let start = 0; start < apps.length; start += RECONCILE_CONCURRENCY) {
+      const window = apps.slice(start, start + RECONCILE_CONCURRENCY)
+      const reconciled = await Promise.all(window.map((app) => this.reconcileApp(app)))
+
+      // Sequential on purpose: updateApp rewrites the whole app list.
+      for (const updated of reconciled) {
+        if (updated === null) continue
+        try {
+          await this.deps.repo.updateApp(updated)
+        } catch {
+          // A row removed mid-pass must not abort the remaining persists.
+        }
       }
+    }
+  }
+
+  /**
+   * One app's reconcile pass, without persisting: the row to write, or null
+   * when nothing changed (or the probe failed). See
+   * {@link reconcileInstallState}.
+   */
+  private async reconcileApp(app: TrackedApp): Promise<TrackedApp | null> {
+    try {
+      const { app: target, verified, command } = await this.probeInstall(app)
+      if (!verified) return this.clearedApp(app)
+
+      // Only an unknown version pays for a probe; a null result keeps the
+      // stored one, so an install the system cannot version stays installed.
+      const probed =
+        app.installedVersion === null ? await this.deps.external.getExternalVersion(target) : null
+      const installedVersion = probed ?? app.installedVersion
+      const packageName = target.packageName !== app.packageName ? target.packageName : undefined
+      const launchCommand = command != null && command !== app.launchCommand ? command : undefined
+      if (
+        installedVersion === app.installedVersion &&
+        packageName === undefined &&
+        launchCommand === undefined
+      ) {
+        return null
+      }
+      return app.copyWith({ installedVersion, packageName, launchCommand, lastChecked: new Date() })
+    } catch {
+      // One unverifiable row must not abort the reconcile of the rest.
+      return null
     }
   }
 
@@ -481,7 +548,8 @@ export class AppService {
       includePrerelease: input.includePrerelease ?? false,
       launchCommand: input.launchCommand ?? null,
       packageName: input.packageName ?? null,
-      installType: (input.installType ?? null) as InstallType | null
+      installType: (input.installType ?? null) as InstallType | null,
+      targetPath: input.targetPath ?? null
     })
     return repo.appendApp(newApp)
   }

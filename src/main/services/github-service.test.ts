@@ -414,6 +414,27 @@ describe('GitHubService getLatestReleaseWithPackageInfo', () => {
     expect(info?.packageName).toBe('first.deb')
   })
 
+  it('prefers the asset naming the installed package over the first asset', async () => {
+    const { client } = stubHttp(async () =>
+      jsonResponse([
+        releaseJson({
+          tag_name: 'v1.0.0',
+          assets: [
+            assetJson('clickhouse-client_26.10.5.57_amd64.deb'),
+            assetJson('clickhouse-server_26.10.5.57_amd64.deb')
+          ]
+        })
+      ])
+    )
+    const service = new GitHubService({ httpClient: client })
+
+    const info = await service.getLatestReleaseWithPackageInfo('o', 'r', {
+      installedPackageName: 'clickhouse-server'
+    })
+
+    expect(info?.packageName).toBe('clickhouse-server_26.10.5.57_amd64.deb')
+  })
+
   it('returns null when no asset matches the requested architecture', async () => {
     const { client } = stubHttp(async () =>
       jsonResponse([releaseJson({ tag_name: 'v1.0.0', assets: [assetJson('app-riscv64.deb')] })])
@@ -651,11 +672,7 @@ describe('GitHubService getGithubReleaseAssets', () => {
         releaseJson({
           tag_name: 'v2.0.0',
           published_at: '2026-05-06T07:08:09Z',
-          assets: [
-            assetJson('app-amd64.deb'),
-            assetJson('app.sha256'),
-            assetJson('notes.txt')
-          ]
+          assets: [assetJson('app-amd64.deb'), assetJson('app.sha256'), assetJson('notes.txt')]
         })
       ])
     )
@@ -702,11 +719,13 @@ describe('GitHubService getGithubReleaseAssets', () => {
     )
     const service = new GitHubService({ httpClient: client, identifyAssetType: classify })
 
-    expect(await service.getGithubReleaseAssets('o', 'r', { assetFilterPattern: '*.rpm' })).toEqual({
-      tagName: null,
-      assets: [],
-      publishedAt: null
-    })
+    expect(await service.getGithubReleaseAssets('o', 'r', { assetFilterPattern: '*.rpm' })).toEqual(
+      {
+        tagName: null,
+        assets: [],
+        publishedAt: null
+      }
+    )
   })
 
   it('rejects an invalid owner or repo before issuing a request', async () => {
@@ -767,10 +786,7 @@ describe('GitHubService filterAssets dialog default glob-plus-arch combo', () =>
       app: trackedApp('taskwire', 'Taskwire')
     })
 
-    expect(result.map((asset) => asset.name)).toEqual([
-      'taskwire',
-      'Taskwire-x86_64.AppImage'
-    ])
+    expect(result.map((asset) => asset.name)).toEqual(['taskwire', 'Taskwire-x86_64.AppImage'])
   })
 
   it('drops the bare binary without app but keeps the alias-matched AppImage', () => {

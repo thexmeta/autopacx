@@ -352,7 +352,10 @@ export class GitHubService {
     const release = await this.getLatestRelease(owner, repo, options)
     if (release === null) return null
 
-    return { release, ...selectPackageInfo(release, options.architectures) }
+    return {
+      release,
+      ...selectPackageInfo(release, options.architectures, options.installedPackageName)
+    }
   }
 
   /**
