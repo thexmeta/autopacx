@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 PlebOne
 
-import { useEffect, useState, type JSX } from 'react'
+import { useState, type JSX } from 'react'
 import type { InstallOptions } from '@core/index'
 import { InstallType } from '@core/models/install-type'
 import type { TrackedApp } from '@core/models/tracked-app'
@@ -87,11 +87,12 @@ export function InstallOptionsDialog({
   // settings/targets have loaded, so the dialog opens with it already filled in.
   // Only when a default directory is configured — otherwise the existing
   // "let the installer decide" behaviour (a null target) is preserved.
-  useEffect(() => {
-    if (prefilled || configuredDir.length === 0 || defaultTargetPath.length === 0) return
-    setCustomPath(defaultTargetPath)
+  // Derived during render (the `prefilled` guard makes it a one-time adjustment)
+  // so the state update does not cascade from an effect.
+  if (!prefilled && configuredDir.length > 0 && defaultTargetPath.length > 0) {
     setPrefilled(true)
-  }, [prefilled, configuredDir, defaultTargetPath])
+    setCustomPath(defaultTargetPath)
+  }
   // `InstallOptions.targetPath` must ALWAYS be a full file path, never a bare
   // directory; a custom path is already complete and is used verbatim.
   const effectiveTarget =

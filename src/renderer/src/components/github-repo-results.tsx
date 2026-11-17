@@ -3,9 +3,11 @@
 
 import { lazy, Suspense, useMemo, useState, type JSX } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import type { GitHubRepoSummaryWire, InstallOptions } from '@core/index'
+import type { AddAppInput, GitHubRepoSummaryWire, InstallOptions } from '@core/index'
+import { installTypeFromString } from '@core/index'
 import { TrackedApp } from '@core/models/tracked-app'
 import { useActions } from '@renderer/src/hooks/use-actions'
+import { useApps } from '@renderer/src/hooks/use-apps'
 import {
   GITHUB_SEARCH_MIN_QUERY_LENGTH,
   githubSearchQueryKey,
@@ -15,13 +17,17 @@ import {
 } from '@renderer/src/hooks/use-github-search'
 import { useGithubSearchDefaults } from '@renderer/src/hooks/use-settings'
 import { cn } from '@renderer/src/lib/cn'
+import { errorMessage } from '@renderer/src/lib/errors'
 import { GithubAssetDialog } from './github-asset-dialog'
 import { DialogFallback } from './lazy-dialog'
 import { SearchField } from './search-field'
 import { Badge, Button, EmptyState, Spinner } from './ui'
 
-// Split into its own chunk and fetched the first time the dialog is opened, so
-// the shared install-options surface stays out of the main bundle.
+// Split into their own chunks and fetched the first time a dialog is opened, so
+// the shared add-app and install-options surfaces stay out of the main bundle.
+const AddAppDialog = lazy(() =>
+  import('./add-app-dialog').then((module) => ({ default: module.AddAppDialog }))
+)
 const InstallOptionsDialog = lazy(() =>
   import('./install-options-dialog').then((module) => ({ default: module.InstallOptionsDialog }))
 )
@@ -36,16 +42,49 @@ function splitFullName(fullName: string): { owner: string; name: string } {
   return { owner: fullName.slice(0, slash), name: fullName.slice(slash + 1) }
 }
 
-/** A transient tracked app used to seed the install-options dialog. */
-function appFromRepo(repo: GitHubRepoSummaryWire, id: number): TrackedApp {
+/**
+ * The app the install steps below act on: every metadata field the add-app
+ * dialog collected, so the installer's auto-pick filters on the configured
+ * pattern instead of an empty one.
+ */
+function trackedAppFrom(
+  repo: GitHubRepoSummaryWire,
+  input: AddAppInput,
+  id: number | null,
+  targetPath: string | null
+): TrackedApp {
   const { owner, name } = splitFullName(repo.full_name)
   return new TrackedApp({
     id,
-    repoOwner: owner,
-    repoName: name,
-    displayName: name,
+    provider: input.provider ?? 'github',
+    repoOwner: input.repoOwner.length > 0 ? input.repoOwner : owner,
+    repoName: input.repoName.length > 0 ? input.repoName : name,
+    displayName: input.displayName,
+    assetFilterPattern: input.assetFilterPattern ?? null,
+    tagPrefix: input.tagPrefix ?? null,
+    architectures: input.architectures ?? [],
+    includePrerelease: input.includePrerelease ?? false,
+    installType: installTypeFromString(input.installType),
+    launchCommand: input.launchCommand ?? null,
+    packageName: input.packageName ?? null,
+    targetPath,
     createdAt: new Date()
   })
+}
+
+/**
+ * The destination the tracked app is recorded with: the confirmed one wins,
+ * then an already-stored path, then none (the installer's own default).
+ */
+function resolveTargetPath(options: InstallOptions, stored: string | null): string | null {
+  const confirmed = options.targetPath?.trim() ?? ''
+  if (confirmed.length > 0) return confirmed
+  return stored != null && stored.trim().length > 0 ? stored : null
+}
+
+/** Whether an add-app rejection means the row is already tracked. */
+function isAlreadyExistsError(error: unknown): boolean {
+  return /already exists/i.test(errorMessage(error))
 }
 
 /** Formats an ISO instant as a local date, falling back to the raw value. */
@@ -107,21 +146,30 @@ export type GithubRepoResultsProps = {
  * GitHub repository search results with debounced querying and "load more"
  * pagination up to GitHub's 1000-result cap.
  *
- * "Add & install" tracks the repository (via `addApp`) and then installs it
- * (via `installApp`) after the user confirms the destination in the shared
- * install-options dialog.
+ * "Add & install" runs the add-app dialog first, seeded with the repository, so
+ * the filters and install metadata are collected before the row is tracked; the
+ * shared install-options dialog then supplies the destination, which is stored
+ * on the new row. Only then is the release asset picked and the install run.
  */
 export function GithubRepoResults({ onOpenSettings }: GithubRepoResultsProps): JSX.Element {
   const { sort, perPage } = useGithubSearchDefaults()
   const { addApp, installApp } = useActions()
+  const { data: trackedApps } = useApps()
   const queryClient = useQueryClient()
 
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(1)
+  /** The repo whose Add & install flow is collecting metadata. */
   const [pendingRepo, setPendingRepo] = useState<GitHubRepoSummaryWire | null>(null)
+  /** Metadata collected for `pendingRepo`, awaiting the destination. */
+  const [metadata, setMetadata] = useState<{
+    repo: GitHubRepoSummaryWire
+    input: AddAppInput
+  } | null>(null)
+  /** The tracked app awaiting an asset choice, plus the confirmed destination. */
   const [installContext, setInstallContext] = useState<{
     repo: GitHubRepoSummaryWire
-    id: number
+    app: TrackedApp
     options: InstallOptions
   } | null>(null)
 
@@ -170,28 +218,52 @@ export function GithubRepoResults({ onOpenSettings }: GithubRepoResultsProps): J
     setPage(1)
   }
 
-  async function handleConfirmInstall(options: InstallOptions): Promise<void> {
+  /** Step 1 of Add & install: metadata collected, ask for the destination next. */
+  function handleMetadataSubmit(input: AddAppInput): void {
     const repo = pendingRepo
     if (repo == null) return
-    const { owner, name } = splitFullName(repo.full_name)
+    setPendingRepo(null)
+    setMetadata({ repo, input })
+  }
+
+  /** Step 2: track the row with the confirmed destination, then pick an asset. */
+  async function handleConfirmInstall(options: InstallOptions): Promise<void> {
+    const context = metadata
+    if (context == null) return
+    const { repo, input } = context
+    const targetPath = resolveTargetPath(options, input.targetPath ?? null)
     try {
-      // Track first, then let the user pick a release asset before installing.
-      const id = await addApp.mutateAsync({ repoOwner: owner, repoName: name, displayName: name })
-      setInstallContext({ repo, id, options })
-    } catch {
-      // The mutations' onError already raised a persistent notification.
-    } finally {
-      setPendingRepo(null)
+      const id = await addApp.mutateAsync({ ...input, targetPath })
+      setMetadata(null)
+      setInstallContext({ repo, app: trackedAppFrom(repo, input, id, targetPath), options })
+    } catch (error) {
+      setMetadata(null)
+      // The mutation's onError already raised the backend message. "Already
+      // exists" is not a dead end: the row is tracked, so carry on to the asset
+      // picker with the stored app, whose id the backend needs.
+      if (!isAlreadyExistsError(error)) return
+      const existing = findTracked(repo)
+      if (existing != null) setInstallContext({ repo, app: existing, options })
     }
+  }
+
+  /** The tracked row for `repo`, if it is already in the list. */
+  function findTracked(repo: GitHubRepoSummaryWire): TrackedApp | null {
+    const { owner, name } = splitFullName(repo.full_name)
+    return (
+      (trackedApps ?? []).find(
+        (app) => app.provider === 'github' && app.repoOwner === owner && app.repoName === name
+      ) ?? null
+    )
   }
 
   async function handleAssetConfirm(assetName: string | null): Promise<void> {
     const context = installContext
     if (context == null) return
-    const { repo, id, options } = context
+    const { app, options } = context
     try {
       await installApp.mutateAsync({
-        app: appFromRepo(repo, id),
+        app,
         options: { ...options, assetName }
       })
     } catch {
@@ -360,10 +432,22 @@ export function GithubRepoResults({ onOpenSettings }: GithubRepoResultsProps): J
 
       {pendingRepo != null ? (
         <Suspense fallback={<DialogFallback />}>
+          <AddAppDialog
+            open
+            seed={{ repository: pendingRepo.full_name }}
+            showTargetPath={false}
+            onClose={() => setPendingRepo(null)}
+            onSubmit={(input) => handleMetadataSubmit(input)}
+          />
+        </Suspense>
+      ) : null}
+
+      {metadata != null ? (
+        <Suspense fallback={<DialogFallback />}>
           <InstallOptionsDialog
-            app={appFromRepo(pendingRepo, -1)}
+            app={trackedAppFrom(metadata.repo, metadata.input, null, null)}
             busy={busy}
-            onCancel={() => setPendingRepo(null)}
+            onCancel={() => setMetadata(null)}
             onConfirm={(options) => void handleConfirmInstall(options)}
           />
         </Suspense>
@@ -371,9 +455,10 @@ export function GithubRepoResults({ onOpenSettings }: GithubRepoResultsProps): J
 
       {installContext != null ? (
         <GithubAssetDialog
-          repoOwner={splitFullName(installContext.repo.full_name).owner}
-          repoName={splitFullName(installContext.repo.full_name).name}
+          repoOwner={installContext.app.repoOwner}
+          repoName={installContext.app.repoName}
           displayName={installContext.repo.full_name}
+          includePrerelease={installContext.app.includePrerelease}
           busy={installApp.isPending}
           onCancel={() => setInstallContext(null)}
           onConfirm={(assetName) => void handleAssetConfirm(assetName)}

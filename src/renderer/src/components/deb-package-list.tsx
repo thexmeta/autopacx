@@ -34,6 +34,11 @@ const EditDebPackageDialog = lazy(() =>
     default: module.EditDebPackageDialog
   }))
 )
+const AddDebPackageDialog = lazy(() =>
+  import('./add-deb-package-dialog').then((module) => ({
+    default: module.AddDebPackageDialog
+  }))
+)
 
 function pkgKey(pkg: TrackedDebPackage): string {
   return pkg.id != null ? `id:${pkg.id}` : `url:${pkg.packageUrl}`
@@ -216,6 +221,7 @@ export function DebPackageList(): JSX.Element {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set())
   const [editPkg, setEditPkg] = useState<TrackedDebPackage | null>(null)
   const [detailsPkg, setDetailsPkg] = useState<TrackedDebPackage | null>(null)
+  const [addOpen, setAddOpen] = useState(false)
 
   const packages = useMemo(() => data ?? [], [data])
   const visiblePackages = useMemo(() => {
@@ -331,6 +337,9 @@ export function DebPackageList(): JSX.Element {
             { value: 'updates', label: 'Updates available' }
           ]}
         />
+        <Button variant="primary" size="small" onClick={() => setAddOpen(true)}>
+          Add package
+        </Button>
         <Button
           variant={multiSelect ? 'default' : 'ghost'}
           size="small"
@@ -379,6 +388,11 @@ export function DebPackageList(): JSX.Element {
         />
       ) : null}
 
+      {addOpen ? (
+        <Suspense fallback={<DialogFallback />}>
+          <AddDebPackageDialog open onClose={() => setAddOpen(false)} />
+        </Suspense>
+      ) : null}
       {editPkg ? (
         <Suspense fallback={<DialogFallback />}>
           <EditDebPackageDialog open pkg={editPkg} onClose={() => setEditPkg(null)} />

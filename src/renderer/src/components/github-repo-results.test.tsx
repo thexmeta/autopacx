@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient } from '@tanstack/react-query'
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
+import { TrackedApp } from '@core/models/tracked-app'
 import { GithubRepoResults } from './github-repo-results'
 import { installMockApi, renderWithProviders } from '@renderer/src/test-utils'
 
@@ -115,7 +116,7 @@ describe('GithubRepoResults', () => {
     )
   })
 
-  it('tracks and installs a repository through addApp then installApp', async () => {
+  it('collects metadata, then the destination, then installs with the full metadata', async () => {
     const addApp = vi.fn().mockResolvedValue(7)
     const installApp = vi.fn().mockResolvedValue({})
     installMockApi({
@@ -131,6 +132,24 @@ describe('GithubRepoResults', () => {
           }
         ]
       }),
+      // The destination dialog resolves a default directory from these targets.
+      getInstallTargets: vi.fn().mockResolvedValue({
+        candidates: [
+          {
+            path: '/usr/local/bin',
+            writable: true,
+            onPath: true,
+            ownedByPackage: false,
+            recommended: true
+          }
+        ],
+        defaultPath: '/usr/local/bin'
+      }),
+      getSettings: vi.fn().mockResolvedValue({
+        hasGithubToken: false,
+        default_architecture: 'amd64',
+        default_install_type: 'deb'
+      }),
       addApp,
       installApp
     })
@@ -140,18 +159,44 @@ describe('GithubRepoResults', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Add and install facebook/react' }))
 
-    // The install-options dialog collects the destination before tracking.
+    // The add-app dialog comes first, seeded with the repo and collecting the
+    // metadata only: the destination is asked for separately.
+    expect(await screen.findByLabelText('Repository')).toHaveValue('facebook/react')
+    expect(screen.getByLabelText('Display name')).toHaveValue('react')
+    expect(screen.queryByLabelText('Installation path')).toBeNull()
+
+    fireEvent.change(screen.getByLabelText('Asset filter pattern'), {
+      target: { value: '*linux*' }
+    })
+    fireEvent.change(screen.getByLabelText('Tag prefix'), { target: { value: 'v' } })
+    fireEvent.click(screen.getByLabelText(/Include pre-releases/))
+    fireEvent.change(screen.getByLabelText('Launch command'), { target: { value: 'react-cli' } })
+    fireEvent.change(screen.getByLabelText('Package name'), { target: { value: 'react-cli' } })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add app' }))
+
+    // The install-options dialog then supplies the destination; wait for its
+    // resolved default (named after the launch command) before confirming.
+    expect(await screen.findByText('/usr/local/bin/react-cli')).toBeInTheDocument()
     fireEvent.click(await screen.findByRole('button', { name: 'Install' }))
 
-    await waitFor(() =>
-      expect(addApp).toHaveBeenCalledWith({
-        repoOwner: 'facebook',
-        repoName: 'react',
-        displayName: 'react'
-      })
-    )
+    await waitFor(() => expect(addApp).toHaveBeenCalledTimes(1))
+    expect(addApp).toHaveBeenCalledWith({
+      provider: 'github',
+      repoOwner: 'facebook',
+      repoName: 'react',
+      displayName: 'react',
+      assetFilterPattern: '*linux*',
+      tagPrefix: 'v',
+      architectures: ['amd64'],
+      includePrerelease: true,
+      launchCommand: 'react-cli',
+      packageName: 'react-cli',
+      installType: 'deb',
+      targetPath: '/usr/local/bin/react-cli'
+    })
 
-    // The asset dialog then offers the release packages; a single candidate is
+    // The asset dialog offers the release packages; a single candidate is
     // preselected, so confirming installs it.
     fireEvent.click(await screen.findByRole('button', { name: 'Install' }))
 
@@ -160,14 +205,80 @@ describe('GithubRepoResults', () => {
       Record<string, unknown>,
       Record<string, unknown>
     ]
-    expect(wire['repo_owner']).toBe('facebook')
-    expect(wire['repo_name']).toBe('react')
-    expect(wire['id']).toBe(7)
+    // Every collected field reaches the installer, so the auto-pick filters on
+    // the pattern the user configured rather than an empty one.
+    expect(wire).toMatchObject({
+      id: 7,
+      repo_owner: 'facebook',
+      repo_name: 'react',
+      display_name: 'react',
+      asset_filter_pattern: '*linux*',
+      tag_prefix: 'v',
+      architectures: ['amd64'],
+      include_prerelease: true,
+      install_type: 'deb',
+      launch_command: 'react-cli',
+      package_name: 'react-cli',
+      target_path: '/usr/local/bin/react-cli'
+    })
     expect(options).toEqual({
-      targetPath: null,
-      binaryName: 'react',
+      targetPath: '/usr/local/bin/react-cli',
+      binaryName: 'react-cli',
       assetName: 'app-amd64.deb'
     })
+  })
+
+  it('continues to install the tracked row when the backend reports it already exists', async () => {
+    const existing = new TrackedApp({
+      id: 42,
+      repoOwner: 'facebook',
+      repoName: 'react',
+      displayName: 'react',
+      createdAt: new Date('2026-01-01T00:00:00Z')
+    })
+    const addApp = vi.fn().mockRejectedValue(new Error('App already exists'))
+    const installApp = vi.fn().mockResolvedValue({})
+    installMockApi({
+      searchGithubRepositories: vi.fn().mockResolvedValue(searchResult([repoItem()])),
+      getApps: vi.fn().mockResolvedValue([existing.toMap()]),
+      getGithubReleaseAssets: vi.fn().mockResolvedValue({
+        tagName: 'v1.0.0',
+        assets: [
+          {
+            name: 'app-amd64.deb',
+            size: 10,
+            downloadUrl: 'https://example.com/app-amd64.deb',
+            installType: 'deb'
+          }
+        ]
+      }),
+      addApp,
+      installApp
+    })
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    renderWithProviders(<GithubRepoResults />, { client })
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'react' } })
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Add and install facebook/react' }))
+    expect(await screen.findByLabelText('Repository')).toHaveValue('facebook/react')
+    // Wait for the tracked list, so the backend verdict can be resolved to a row.
+    await waitFor(() => expect(client.getQueryData(['apps'])).toBeDefined())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add app' }))
+    expect(await screen.findByText('react is already tracked.')).toBeInTheDocument()
+    fireEvent.click(await screen.findByRole('button', { name: 'Install' }))
+
+    await waitFor(() => expect(addApp).toHaveBeenCalledTimes(1))
+    // The backend error is surfaced, never swallowed.
+    expect(await screen.findByText(/App already exists/)).toBeInTheDocument()
+
+    // The flow still reaches the asset picker with the already-tracked row.
+    fireEvent.click(await screen.findByRole('button', { name: 'Install' }))
+    await waitFor(() => expect(installApp).toHaveBeenCalledTimes(1))
+    const [wire] = installApp.mock.calls[0] as [Record<string, unknown>]
+    expect(wire['id']).toBe(42)
+    expect(wire['repo_owner']).toBe('facebook')
   })
 
   it('adds a repository to the list without installing it', async () => {

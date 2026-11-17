@@ -13,6 +13,7 @@ import {
   type JSX,
   type ReactNode
 } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import type { BatchProgressEvent, BatchUpdateResult, OperationProgressEvent } from '@core/index'
 
 /**
@@ -40,21 +41,32 @@ const IpcEventsContext = createContext<IpcEventsValue>({ activeOperation: null }
  * itself once the batch has accounted for every item (`completed >= total`) or
  * a single operation reaches a terminal phase (`done`/`failed`), so a finished
  * operation does not leave a stale bar on screen.
+ *
+ * A `data-changed` event reports a collection the main process refetched on its
+ * own (the startup reconcile): it invalidates exactly the listed query keys and
+ * never touches the banner.
  */
 export function IpcEventsProvider({ children }: { children: ReactNode }): JSX.Element {
   const [activeOperation, setActiveOperation] = useState<ActiveOperation | null>(null)
+  const queryClient = useQueryClient()
 
   useEffect(() => {
     const unsubscribe = window.autopacx.onEvent((event) => {
-      if ('kind' in event) {
+      if ('kind' in event && event.kind === 'data-changed') {
+        for (const key of event.keys) {
+          void queryClient.invalidateQueries({ queryKey: [key] })
+        }
+        return
+      }
+      if ('kind' in event && event.kind === 'operation') {
         const terminal = event.phase === 'done' || event.phase === 'failed'
         setActiveOperation(terminal ? null : { kind: 'operation', event })
-      } else {
-        setActiveOperation(event.completed >= event.total ? null : { kind: 'batch', event })
+        return
       }
+      setActiveOperation(event.completed >= event.total ? null : { kind: 'batch', event })
     })
     return unsubscribe
-  }, [])
+  }, [queryClient])
 
   const value = useMemo(() => ({ activeOperation }), [activeOperation])
 
