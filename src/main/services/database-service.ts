@@ -188,7 +188,17 @@ export class DatabaseService {
     headers?: Record<string, string>
   ): Promise<HttpResponse> {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const timer = setTimeout(() => {
+      // A throwing abort (e.g. an already-settled request) must never surface as
+      // an uncaught exception in the main process, so the timer body swallows it
+      // and records it instead; the request path still reports its own outcome.
+      try { controller.abort() } catch (error) {
+        void this.debugLog(
+          'DatabaseService',
+          `Ignored error aborting request to ${uri.toString()}: ${errorMessage(error)}`
+        )
+      }
+    }, this.timeoutMs)
     try {
       return await this.http.request(uri.toString(), {
         method,

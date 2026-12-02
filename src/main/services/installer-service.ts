@@ -11,11 +11,15 @@ import { APP_NAME } from '@core/index'
 import { InstallType } from '@core/models/install-type'
 import type { TrackedApp } from '@core/models/tracked-app'
 import type { TrackedDebPackage } from '@core/models/tracked-deb-package'
+import { extractFetchCause } from './fetch-errors'
+import type { FetchCause } from './fetch-errors'
 import { InstallLocationResolver } from './install-location'
-import { AUTOPACX_HELPER_PATH } from './privileged-helper'
+import { AUTOPACX_HELPER_PATH, PACKAGE_NAME_PATTERN } from './privileged-helper'
 import type { HelperVerb } from './privileged-helper'
 import { acquireProcessSlot, runProcess } from './process-runner'
 import type { ProcessResult } from './process-runner'
+import { createProxyDispatcher, withDispatcher } from './proxy-dispatcher'
+import type { Dispatcher } from 'undici'
 
 /**
  * Ported from `lib/services/installer_service.dart`.
@@ -38,6 +42,97 @@ export class InstallFailure extends Error {
   override toString(): string {
     return this.message
   }
+}
+
+/** Re-exported so the metadata fetches share the same cause walker (T4). */
+export { extractFetchCause }
+export type { FetchCause }
+
+/**
+ * Codes that signal a transient transport failure worth retrying: DNS, refused
+ * or reset connections, timeouts, and undici's own `UND_ERR_*` codes.
+ */
+const RETRYABLE_FETCH_CODES = new Set([
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE'
+])
+
+/** TLS/certificate failures: retrying cannot fix a certificate the server presents. */
+const NON_RETRYABLE_FETCH_CODES = new Set([
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'ERR_SSL_UNSUPPORTED_PROTOCOL',
+  'ERR_SSL_PROTOCOL_ERROR'
+])
+
+const RETRYABLE_FETCH_NAMES = new Set(['AbortError', 'TimeoutError'])
+
+/** The `.code` of an Error-like value, or null when it is not a string. */
+function fetchErrorCode(error: unknown): string | null {
+  const code = (error as { code?: unknown } | null)?.code
+  return typeof code === 'string' ? code : null
+}
+
+/**
+ * Whether failing `error` is a candidate for a retry.
+ *
+ * Transient network, timeout and `UND_ERR_*` failures are retryable; TLS and
+ * certificate errors are not, because the next attempt meets the same cert.
+ * When the error has no code of its own, the cause chain is consulted, so the
+ * undici `TypeError('fetch failed')` wrapping an `ECONNRESET` still counts.
+ */
+export function isRetryableFetchError(error: unknown): boolean {
+  const code = fetchErrorCode(error) ?? extractFetchCause(error).code
+  if (code != null) {
+    if (NON_RETRYABLE_FETCH_CODES.has(code)) return false
+    if (RETRYABLE_FETCH_CODES.has(code) || code.startsWith('UND_ERR_')) return true
+  }
+  const name = (error as { name?: unknown } | null)?.name
+  return typeof name === 'string' && RETRYABLE_FETCH_NAMES.has(name)
+}
+
+/**
+ * A failed asset download carrying the underlying cause extracted from the
+ * `fetch` failure.
+ *
+ * The cause text is folded into the message because Electron's structured clone
+ * drops custom Error properties across IPC (see {@link GitHubRateLimitError});
+ * the fields stay for in-process callers such as the retry logic.
+ */
+export class DownloadError extends Error {
+  readonly url: string
+  /** Underlying code (`ENOTFOUND`, a TLS code, `UND_ERR_*`), or null. */
+  readonly causeCode: string | null
+  /** Underlying message, or null when the chain carried none. */
+  readonly causeMessage: string | null
+  /** Whether the failure is worth retrying. */
+  readonly retryable: boolean
+
+  constructor(url: string, cause: unknown, options: { retryable?: boolean } = {}) {
+    const extracted = extractFetchCause(cause)
+    super(`Download failed: ${formatCause(extracted)} (${url})`, { cause })
+    this.name = 'DownloadError'
+    this.url = url
+    this.causeCode = extracted.code
+    this.causeMessage = extracted.message
+    this.retryable = options.retryable ?? isRetryableFetchError(cause)
+  }
+}
+
+/** Renders a cause as `<code>: <message>` (or the bare message) for the error text. */
+function formatCause(cause: FetchCause): string {
+  if (cause.code == null) {
+    return cause.message.length > 0 && cause.message !== 'fetch failed'
+      ? cause.message
+      : 'fetch failed (no underlying cause)'
+  }
+  return cause.message === cause.code ? cause.code : `${cause.code}: ${cause.message}`
 }
 
 export interface PrivilegedRunOptions {
@@ -118,11 +213,48 @@ export interface LaunchEnvironment {
 export interface InstallResult {
   readonly launchCommand: string | null
   readonly packageName: string | null
+  /**
+   * `InstallResult.selectedBinaries`: the executables this install linked, in
+   * the installer's sorted order. Empty for non-`appFolder` results.
+   */
+  readonly selectedBinaries?: readonly string[]
+  /**
+   * `InstallResult.linkPaths`: absolute paths of every link the install
+   * created, primary first. Persisted so an uninstall removes exactly them;
+   * empty for non-`appFolder` results.
+   */
+  readonly linkPaths?: readonly string[]
+}
+
+/** What {@link InstallerService.inspectArchive} reports about an archive. */
+export interface ArchiveInspectionResult {
+  /** `binary` only for a zip of nothing but executables; else `appFolder`. */
+  readonly installType: InstallType
+  /** Sorted archive-relative paths of the executable binaries it ships. */
+  readonly binaries: string[]
+}
+
+/** One filesystem entry extracted from an archive, with the facts the classifier reads. */
+interface ExtractedEntry {
+  readonly relativePath: string
+  readonly absolutePath: string
+  readonly regularFile: boolean
+  readonly executable: boolean
 }
 
 export interface InstallPackageOptions {
   readonly targetPath?: string | null
   readonly binaryName?: string | null
+  /** `/opt/<folderName>` directory an appFolder archive extracts into (REQ-022). */
+  readonly folderName?: string | null
+  /** Archive-relative paths of the executables to install; required when the archive ships several. */
+  readonly selectedBinaries?: readonly string[] | null
+  /**
+   * Whether `selectedBinaries` came from the record (a stored update) rather
+   * than the user. A record-sourced entry the new archive no longer ships is
+   * dropped instead of failing the update.
+   */
+  readonly selectionFromRecord?: boolean
 }
 
 export interface InstallerServiceOptions {
@@ -141,6 +273,12 @@ export interface InstallerServiceOptions {
    */
   readonly launchExitGraceMs?: number
   readonly maxDownloadBytes?: number
+  /**
+   * @deprecated No longer aborts anything. Downloads are never interrupted by a
+   * wall-clock timer, so this value is ignored by {@link InstallerService.downloadFile};
+   * it is kept only so existing configs and tests still type-check.
+   */
+  readonly downloadTimeoutMs?: number
   /** Absolute path of the root-owned helper; defaults to the installed path. */
   readonly privilegedHelperPath?: string
   /** Whether the helper is installed; injectable so tests need no root. */
@@ -156,7 +294,44 @@ interface DownloadedFileRecord {
 /** Upper bound on a single downloaded asset: 1 GiB. */
 const DEFAULT_MAX_DOWNLOAD_BYTES = 1 << 30
 
-const DOWNLOAD_TIMEOUT_MS = 30_000
+/** Resolves after `ms`, honouring vitest's fake timers (same shape as GitHubService). */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** Per-attempt budget retired: downloads are no longer aborted by a wall-clock timer. */
+export const DOWNLOAD_TIMEOUT_MS = 30_000
+
+/** Total attempts (the first try plus two retries) for a transient failure. */
+const MAX_DOWNLOAD_ATTEMPTS = 3
+
+/** First retry delay; doubles per attempt (`2 ** attempt`) before jitter. */
+const BACKOFF_BASE_MS = 1_000
+
+/** Cap on any single wait (exponential or `Retry-After`), so a hostile header cannot stall us. */
+const BACKOFF_MAX_MS = 30_000
+
+/** Statuses worth retrying: rate limiting, temporary unavailability, and server errors. */
+function isRetryableStatus(statusCode: number): boolean {
+  return statusCode === 429 || statusCode === 503 || statusCode >= 500
+}
+
+/** `Retry-After` in milliseconds, or null when absent or not a whole number of seconds. */
+function retryAfterMs(headers: Readonly<Record<string, string>>): number | null {
+  const raw = headers['retry-after']
+  if (raw == null) return null
+  const seconds = Number.parseInt(raw.trim(), 10)
+  if (!Number.isFinite(seconds) || seconds < 0 || String(seconds) !== raw.trim()) return null
+  return Math.min(seconds * 1000, BACKOFF_MAX_MS)
+}
+
+/** Wait before the next attempt: `Retry-After` when present, else exponential plus jitter, capped. */
+function downloadBackoffMs(attempt: number, retryAfter: number | null): number {
+  if (retryAfter != null) return retryAfter
+  const exponential = BACKOFF_BASE_MS * 2 ** attempt
+  const jitter = Math.floor(Math.random() * BACKOFF_BASE_MS)
+  return Math.min(exponential + jitter, BACKOFF_MAX_MS)
+}
 
 /**
  * How long a launched process may run before we treat the launch as successful.
@@ -168,7 +343,13 @@ const DEFAULT_LAUNCH_EXIT_GRACE_MS = 1_500
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
-const BINARY_ARCHIVE_SUFFIXES = [
+/**
+ * The archive suffixes the app understands. `identifyAssetType` reports every
+ * one of them as `appFolder`, because a filename cannot tell a single-binary
+ * archive from an application tree; {@link InstallerService.inspectArchive} is
+ * the authoritative classification at install time (REQ-015).
+ */
+const ARCHIVE_SUFFIXES = [
   '.tar.gz',
   '.tgz',
   '.tar.xz',
@@ -285,10 +466,17 @@ export async function defaultPrivilegedProcessRunner(
 }
 
 /** Wraps Node's global `fetch` into the streaming download contract. */
-function createNodeDownloadClient(): DownloadHttpClient {
+export function createNodeDownloadClient(): DownloadHttpClient {
+  // One agent per client instance (reused across the retry attempts of a single
+  // download), and only when a proxy env var asks for it; otherwise `null` and
+  // `fetch` keeps its default dispatcher.
+  const dispatcher: Dispatcher | null = createProxyDispatcher()
   return {
     async send(url, signal) {
-      const response = await fetch(url, { method: 'GET', redirect: 'manual', signal })
+      const response = await fetch(
+        url,
+        withDispatcher({ method: 'GET', redirect: 'manual', signal }, dispatcher)
+      )
 
       const headers: Record<string, string> = {}
       response.headers.forEach((value, key) => {
@@ -313,6 +501,12 @@ function createNodeDownloadClient(): DownloadHttpClient {
         isRedirect: REDIRECT_STATUSES.has(response.status),
         stream
       }
+    },
+    close() {
+      // Fire-and-forget: the retry loop calls this synchronously in a `finally`,
+      // and tearing down idle sockets must not delay the caller. A closed agent
+      // is discarded with the client, so nothing else can reach it.
+      void dispatcher?.close()
     }
   }
 }
@@ -517,6 +711,9 @@ export class InstallerService {
   /** Upper bound on a single downloaded asset. */
   maxDownloadBytes: number
 
+  /** @deprecated Ignored: retained only so the option still type-checks. */
+  downloadTimeoutMs: number
+
   /** Absolute path of the root-owned helper invoked through `pkexec`. */
   privilegedHelperPath: string
 
@@ -546,6 +743,7 @@ export class InstallerService {
     this.spawnDetached = options.spawnDetached ?? defaultDetachedSpawner
     this.launchExitGraceMs = options.launchExitGraceMs ?? DEFAULT_LAUNCH_EXIT_GRACE_MS
     this.maxDownloadBytes = options.maxDownloadBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES
+    this.downloadTimeoutMs = options.downloadTimeoutMs ?? DOWNLOAD_TIMEOUT_MS
     this.privilegedHelperPath = options.privilegedHelperPath ?? AUTOPACX_HELPER_PATH
     this.helperInstalled = options.helperInstalled ?? (() => fileExists(this.privilegedHelperPath))
   }
@@ -606,67 +804,103 @@ export class InstallerService {
     const dir = await this.downloadsDir()
     const filePath = path.join(dir, this.sanitizeFilename(filename))
 
+    // Created once, outside the retry loop, so a pooled/proxied transport agent
+    // is reused across attempts instead of being rebuilt on every try.
     const client = this.httpClientFactory()
-    let writing = false
+    let lastError: unknown
     try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS)
-      let response: DownloadStreamedResponse
-      try {
-        response = await this.sendFollowingHttpsRedirects(client, uri, controller.signal)
-      } finally {
-        clearTimeout(timer)
-      }
-
-      if (response.statusCode !== 200) {
-        throw new Error(`Failed to download file: ${response.statusCode}`)
-      }
-
-      const declared = response.contentLength
-      if (declared != null && declared > this.maxDownloadBytes) {
-        throw new Error(
-          `Refusing to download ${url}: ${declared} bytes exceeds the ` +
-            `${this.maxDownloadBytes} byte limit`
-        )
-      }
-
-      const handle = await fs.open(filePath, 'w')
-      writing = true
-      let written = 0
-      const hash = createHash('sha256')
-      try {
-        for await (const chunk of response.stream) {
-          written += chunk.byteLength
-          if (written > this.maxDownloadBytes) {
-            throw new Error(
-              `Aborting download of ${url}: exceeded the ${this.maxDownloadBytes} byte limit`
-            )
-          }
-          hash.update(chunk)
-          await handle.write(chunk)
+      for (let attempt = 0; attempt < MAX_DOWNLOAD_ATTEMPTS; attempt++) {
+        if (attempt > 0) {
+          // Full re-download each attempt: the file is re-opened with 'w', so a
+          // partial body from the previous try must not survive to be appended.
+          await this.removePartial(filePath)
         }
-      } finally {
-        await handle.close()
+
+        // Never aborted: the signal is still handed to the transport so a caller
+        // that later wires an explicit cancel keeps working, but no wall-clock
+        // timer ever fires it. A slow download must finish, not die on a clock.
+        const controller = new AbortController()
+        let retryAfter: number | null = null
+        try {
+          const response = await this.sendFollowingHttpsRedirects(client, uri, controller.signal)
+          if (response.statusCode === 200) {
+            return await this.streamToFile(uri, filePath, response)
+          }
+          if (!isRetryableStatus(response.statusCode)) {
+            throw new Error(`Failed to download file: ${response.statusCode}`)
+          }
+          retryAfter = retryAfterMs(response.headers)
+          lastError = new Error(`Failed to download file: ${response.statusCode}`)
+        } catch (error) {
+          if (!isRetryableFetchError(error)) throw error
+          lastError = error
+        }
+
+        if (attempt < MAX_DOWNLOAD_ATTEMPTS - 1) {
+          await sleep(downloadBackoffMs(attempt, retryAfter))
+        }
       }
-      // Remember the exact bytes so the privileged install can refuse a file
-      // that changed on disk after it was downloaded (TOCTOU).
-      this.downloadedFiles.set(path.resolve(filePath), {
-        size: written,
-        sha256: hash.digest('hex')
-      })
-      return filePath
-    } catch (error) {
-      if (isAbortError(error)) {
-        throw new Error(`Timed out downloading file after 30s: ${url}`, { cause: error })
+
+      const finalError = lastError
+      if (finalError instanceof Error && finalError.message.startsWith('Failed to download file:')) {
+        throw finalError
       }
-      // A truncated file must never be mistaken for a complete download.
-      if (writing && (await fileExists(filePath))) {
-        await fs.rm(filePath, { force: true })
-      }
-      throw error
+      throw new DownloadError(url, finalError, { retryable: isRetryableFetchError(finalError) })
     } finally {
       client.close?.()
     }
+  }
+
+  /** Deletes a partial download; a truncated file must never be mistaken for a complete one. */
+  private async removePartial(filePath: string): Promise<void> {
+    if (await fileExists(filePath)) {
+      await fs.rm(filePath, { force: true })
+    }
+  }
+
+  /** Streams a 200 response into `filePath`, enforcing the size cap, and records its bytes. */
+  private async streamToFile(
+    uri: URL,
+    filePath: string,
+    response: DownloadStreamedResponse
+  ): Promise<string> {
+    const url = uri.toString()
+    const declared = response.contentLength
+    if (declared != null && declared > this.maxDownloadBytes) {
+      throw new Error(
+        `Refusing to download ${url}: ${declared} bytes exceeds the ` +
+          `${this.maxDownloadBytes} byte limit`
+      )
+    }
+
+    const handle = await fs.open(filePath, 'w')
+    let written = 0
+    const hash = createHash('sha256')
+    try {
+      for await (const chunk of response.stream) {
+        written += chunk.byteLength
+        if (written > this.maxDownloadBytes) {
+          throw new Error(
+            `Aborting download of ${url}: exceeded the ${this.maxDownloadBytes} byte limit`
+          )
+        }
+        hash.update(chunk)
+        await handle.write(chunk)
+      }
+    } catch (error) {
+      await handle.close()
+      // A truncated file must never survive to be installed (or resumed onto).
+      await this.removePartial(filePath)
+      throw error
+    }
+    await handle.close()
+    // Remember the exact bytes so the privileged install can refuse a file
+    // that changed on disk after it was downloaded (TOCTOU).
+    this.downloadedFiles.set(path.resolve(filePath), {
+      size: written,
+      sha256: hash.digest('hex')
+    })
+    return filePath
   }
 
   /**
@@ -823,6 +1057,9 @@ export class InstallerService {
       case InstallType.binary:
         return this.installBinary(filePath, options)
 
+      case InstallType.appFolder:
+        return this.installAppFolder(filePath, options)
+
       default:
         throw new Error(`Installation not supported for ${type}`)
     }
@@ -855,9 +1092,7 @@ export class InstallerService {
     // a file swapped on disk after download is never turned into a root install.
     await this.verifyDownloadUnchanged(filePath)
 
-    const isArchive = BINARY_ARCHIVE_SUFFIXES.some((suffix) =>
-      filePath.toLowerCase().endsWith(suffix)
-    )
+    const isArchive = ARCHIVE_SUFFIXES.some((suffix) => filePath.toLowerCase().endsWith(suffix))
     let tempDir: string | null = null
     try {
       let payload: string
@@ -897,6 +1132,203 @@ export class InstallerService {
         }
       }
     }
+  }
+
+  /**
+   * Installs an application bundle into `/opt/<folderName>`.
+   *
+   * The archive is extracted into a throwaway temp dir only to enumerate its
+   * executables and read a shipped `.desktop` entry. The privileged extraction
+   * into `/opt` is performed by the helper from the original download, so this
+   * process never copies user-writable content into a root-owned tree.
+   */
+  private async installAppFolder(
+    filePath: string,
+    options: InstallPackageOptions
+  ): Promise<InstallResult> {
+    // Validation comes first: `folderName` becomes a segment of a root-owned
+    // path, so nothing may be extracted or executed before it is known safe.
+    const folderName = InstallerService.folderNameOrThrow(options.folderName)
+    // The downloaded artifact is re-verified before it is read or extracted, so
+    // a file swapped on disk after download is never turned into a root install.
+    await this.verifyDownloadUnchanged(filePath)
+
+    let tempDir: string | null = null
+    let stagedDesktop: string | null = null
+    try {
+      tempDir = await fs.mkdtemp(path.join(tmpdir(), 'autopacx_appfolder_'))
+      await this.extractArchive(filePath, tempDir)
+
+      const binaries = await this.collectBinaries(await listExtractedEntries(tempDir))
+      if (binaries.length === 0) {
+        throw new InstallFailure('No executable binary found in archive')
+      }
+      const selected = InstallerService.resolveSelectedBinaries(
+        binaries,
+        options.selectedBinaries ?? null,
+        options.selectionFromRecord ?? false
+      )
+      const primary = selected[0]
+      if (primary === undefined) throw new InstallFailure('No executable binary found in archive')
+
+      const destDir = path.posix.join('/opt', folderName)
+      const desktopDest = path.posix.join('/usr/share/applications', `${folderName}.desktop`)
+      stagedDesktop = await this.stageDesktopEntry(tempDir, folderName, primary)
+      const symlinkPairs = InstallerService.appFolderSymlinkPairs(folderName, selected)
+      // Every second element of the argv pairs is a link this install creates;
+      // returning them lets the record carry the exact on-disk truth.
+      const linkPaths = symlinkPairs.filter((_, index) => index % 2 === 1)
+
+      // REQ-036: ONE privileged call does the extraction, the symlinks and the
+      // desktop entry; each path is validated by both sides before it runs.
+      await this.runPrivileged('appfolder-install', [
+        filePath,
+        destDir,
+        stagedDesktop,
+        desktopDest,
+        ...symlinkPairs
+      ])
+
+      await this.deleteTempDownload(filePath)
+      return {
+        launchCommand: path.posix.join(destDir, primary),
+        packageName: null,
+        selectedBinaries: selected,
+        linkPaths
+      }
+    } finally {
+      if (stagedDesktop != null) await this.removeIfPresent(stagedDesktop)
+      if (tempDir != null) {
+        try {
+          await fs.rm(tempDir, { recursive: true, force: true })
+        } catch (error) {
+          await this.log(
+            'InstallerService',
+            `Could not remove temp dir ${tempDir}: ${errorMessage(error)}`
+          )
+        }
+      }
+    }
+  }
+
+  /** REQ-020: the folder name is user input that must be one safe path segment. */
+  private static folderNameOrThrow(raw: string | null | undefined): string {
+    const folderName = raw?.trim() ?? ''
+    if (folderName.length === 0) {
+      throw new InstallFailure('Folder name is required for an app folder install')
+    }
+    // The pattern already rejects separators and a leading '-'; the explicit
+    // '..' check rejects a dot-dot segment that the pattern alone allows.
+    if (!PACKAGE_NAME_PATTERN.test(folderName) || folderName.includes('..')) {
+      throw new InstallFailure(`Invalid folder name: ${folderName}`)
+    }
+    return folderName
+  }
+
+  /**
+   * Resolves the executable list to install: the caller's selection when given
+   * (validated against the archive), otherwise the archive's binaries.
+   * Sorted archive order makes the first entry the primary (REQ-033).
+   *
+   * `selectionFromRecord` relaxes the strict rule: the record's relpaths may
+   * name binaries a new release renamed or moved, and the update path has no
+   * picker to re-ask. The missing entries are dropped, and when nothing is left
+   * (or the archive ships one binary) the archive auto-selects, so a stale
+   * selection never fails an update with a message that blames the archive.
+   */
+  private static resolveSelectedBinaries(
+    binaries: readonly string[],
+    requested: readonly string[] | null,
+    selectionFromRecord = false
+  ): string[] {
+    const sorted = [...binaries].sort(compareStrings)
+    const wanted = (requested ?? []).filter((candidate) => candidate.length > 0)
+    if (wanted.length === 0) {
+      if (sorted.length > 1 && !selectionFromRecord) {
+        throw new InstallFailure('Binary selection required')
+      }
+      return sorted
+    }
+    const present = wanted.filter((candidate) => sorted.includes(candidate))
+    if (selectionFromRecord) {
+      if (present.length === 0 || sorted.length === 1) return sorted
+      return [...new Set(present)].sort(compareStrings)
+    }
+    for (const candidate of wanted) {
+      if (!sorted.includes(candidate)) {
+        throw new InstallFailure(`Selected binary is not in the archive: ${candidate}`)
+      }
+    }
+    return [...new Set(wanted)].sort(compareStrings)
+  }
+
+  /**
+   * Symlink argv pairs for `appfolder-install`: the primary binary is linked as
+   * `/usr/bin/<folderName>`, every other selected binary under its own basename.
+   * A basename that would collide with the folder link or another selection
+   * gains a `-<n>` suffix so no link is silently lost (REQ-033).
+   */
+  private static appFolderSymlinkPairs(folderName: string, selected: readonly string[]): string[] {
+    const pairs: string[] = []
+    const used = new Set<string>([folderName])
+    for (const [index, relPath] of selected.entries()) {
+      if (index === 0) {
+        pairs.push(relPath, path.posix.join('/usr/bin', folderName))
+        continue
+      }
+      const base = path.posix.basename(relPath)
+      let linkName = base
+      let suffix = 2
+      while (used.has(linkName)) linkName = `${base}-${suffix++}`
+      used.add(linkName)
+      pairs.push(relPath, path.posix.join('/usr/bin', linkName))
+    }
+    return pairs
+  }
+
+  /**
+   * Writes the desktop entry the helper installs: the first shipped `*.desktop`
+   * rewritten per REQ-032, or a minimal generated entry when none ships.
+   * Staging the content as a file under the download roots keeps it out of the
+   * helper's argv (SEC-006).
+   */
+  private async stageDesktopEntry(
+    extractedDir: string,
+    folderName: string,
+    primaryRelPath: string
+  ): Promise<string> {
+    const execLine = `Exec=${path.posix.join('/opt', folderName, primaryRelPath)} %U`
+    const shipped = await InstallerService.readShippedDesktopEntry(extractedDir)
+    const content =
+      shipped == null
+        ? [
+            '[Desktop Entry]',
+            'Type=Application',
+            `Name=${folderName}`,
+            execLine,
+            'Terminal=false',
+            ''
+          ].join('\n')
+        : rewriteDesktopEntry(shipped, execLine)
+
+    const stagingDir = await this.stagingDir()
+    const staged = path.join(
+      stagingDir,
+      `${folderName}.${process.pid}.${randomBytes(8).toString('hex')}.desktop`
+    )
+    await fs.writeFile(staged, content, 'utf8')
+    return staged
+  }
+
+  /** Content of the first (sorted) shipped `.desktop` entry, or null. */
+  private static async readShippedDesktopEntry(root: string): Promise<string | null> {
+    const entries = await listExtractedEntries(root)
+    const desktop = entries
+      .filter((entry) => entry.regularFile && entry.relativePath.toLowerCase().endsWith('.desktop'))
+      .map((entry) => entry.relativePath)
+      .sort(compareStrings)[0]
+    if (desktop === undefined) return null
+    return fs.readFile(path.join(root, desktop), 'utf8')
   }
 
   private async extractArchive(archivePath: string, destination: string): Promise<void> {
@@ -1206,6 +1638,8 @@ export class InstallerService {
       )
     } else if (type === InstallType.binary) {
       await this.uninstallBinary(app)
+    } else if (type === InstallType.appFolder) {
+      await this.uninstallAppFolder(app)
     } else if (type === InstallType.source) {
       throw new Error(
         `Uninstall is not supported for ${type}; remove it with the ` +
@@ -1259,6 +1693,46 @@ export class InstallerService {
     // install allowlist.
     if (targetExists) await this.runPrivileged('binary-remove', [target])
     if (backup != null) await this.restoreBinaryBackup(backup, target, false)
+  }
+
+  /**
+   * Uninstalls an appFolder app (REQ-037): the `/opt/<name>` tree, its desktop
+   * entry and every `/usr/bin` link the install created, all through ONE helper
+   * call. The folder comes from the record's `targetPath`; the links are the
+   * exact paths the install persisted, because a non-primary link's name
+   * depends on the archive that was installed and cannot be re-derived. A row
+   * installed before the link list existed falls back to the primary link only.
+   * The helper ignores missing paths, so uninstalling twice is safe.
+   */
+  private async uninstallAppFolder(app: TrackedApp): Promise<void> {
+    const folderName = InstallerService.appFolderName(app)
+    if (folderName == null) {
+      throw new Error('Cannot uninstall this app: no installed path is stored for this app.')
+    }
+    const links =
+      app.linkPaths.length > 0 ? app.linkPaths : [path.posix.join('/usr/bin', folderName)]
+    await this.runPrivileged('appfolder-remove', [
+      path.posix.join('/opt', folderName),
+      path.posix.join('/usr/share/applications', `${folderName}.desktop`),
+      ...links
+    ])
+  }
+
+  /**
+   * The `/opt/<name>` folder an appFolder install recorded as its `targetPath`.
+   *
+   * `installAppFolder` stores the destination the privileged extraction used,
+   * so the folder is read straight from the record; the launch command is a
+   * hint, never a source (removing a folder guessed from it could delete a
+   * tree the install never created). The name must be one safe path segment
+   * before it becomes an argument to the root-owned helper.
+   */
+  private static appFolderName(app: TrackedApp): string | null {
+    const stored = app.targetPath?.trim() ?? ''
+    if (!stored.startsWith('/opt/')) return null
+    const segment = stored.slice('/opt/'.length)
+    if (!PACKAGE_NAME_PATTERN.test(segment) || segment.includes('..')) return null
+    return segment
   }
 
   /** Path of the file the last install replaced, or null when there is none. */
@@ -1661,8 +2135,11 @@ export class InstallerService {
     if (lower.endsWith('.appimage')) return InstallType.appImage
     if (lower.endsWith('.flatpak')) return InstallType.flatpak
     if (lower.endsWith('.snap')) return InstallType.snap
-    if (BINARY_ARCHIVE_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
-      return InstallType.binary
+    if (ARCHIVE_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
+      // Archives are listed as appFolder even when they hold a single binary:
+      // only the contents can tell, and identifyAssetType must stay synchronous
+      // and file-read free. inspectArchive reclassifies at install time.
+      return InstallType.appFolder
     }
     // An extension-less asset name carries no format information, so "has no
     // dot" is not evidence of anything. Require positive evidence instead: a
@@ -1697,6 +2174,74 @@ export class InstallerService {
       return hasBinaryNameSignal(basename, options.app ?? null) ? InstallType.binary : null
     }
     return null
+  }
+
+  /**
+   * Inspects a downloaded archive and reports the install flow it fits plus the
+   * executable binaries it ships.
+   *
+   * This is the authoritative classification that `identifyAssetType` cannot
+   * make from a filename: a `.zip` of one ELF executable is a `binary` install,
+   * while a `.zip` holding directories, symlinks or data files is an
+   * `appFolder`. The tar family is always `appFolder`. The archive is extracted
+   * into a throwaway temp dir — the same tools the install itself uses — so
+   * entries are judged as real filesystem entries, where symlinks, execute bits
+   * and ELF magic are all observable.
+   *
+   * Never throws: a corrupt, encrypted or unreadable archive (or a missing
+   * extractor) is reported as `appFolder` with no binaries, the conservative
+   * fallback.
+   */
+  async inspectArchive(filePath: string): Promise<ArchiveInspectionResult> {
+    let tempDir: string | null = null
+    try {
+      tempDir = await fs.mkdtemp(path.join(tmpdir(), 'autopacx_inspect_'))
+      await this.extractArchive(filePath, tempDir)
+      const entries = await listExtractedEntries(tempDir)
+      const binaries = await this.collectBinaries(entries)
+
+      // REQ-011: a zip is a `binary` only when EVERY entry is a regular,
+      // non-documentation executable; one directory, symlink or data file makes
+      // it an application folder.
+      const isZip = filePath.toLowerCase().endsWith('.zip')
+      const everyEntryIsBinary =
+        isZip &&
+        entries.length > 0 &&
+        entries.every((entry) => entry.regularFile) &&
+        binaries.length === entries.length
+
+      return {
+        installType: everyEntryIsBinary ? InstallType.binary : InstallType.appFolder,
+        binaries
+      }
+    } catch {
+      return { installType: InstallType.appFolder, binaries: [] }
+    } finally {
+      if (tempDir != null) {
+        try {
+          await fs.rm(tempDir, { recursive: true, force: true })
+        } catch {
+          // Best effort: inspection result must not fail on cleanup.
+        }
+      }
+    }
+  }
+
+  /**
+   * Sorted archive-relative paths of the executable binaries among `entries`.
+   * Shared by the archive classifier and the appFolder install, so both agree
+   * on exactly what counts as an installable binary.
+   */
+  private async collectBinaries(entries: readonly ExtractedEntry[]): Promise<string[]> {
+    const binaries: string[] = []
+    for (const entry of entries) {
+      if (!entry.regularFile) continue
+      if (NON_BINARY_BASENAMES.has(path.basename(entry.relativePath).toLowerCase())) continue
+      if (entry.executable || (await this.isElf(entry.absolutePath))) {
+        binaries.push(entry.relativePath)
+      }
+    }
+    return binaries.sort(compareStrings)
   }
 
   // --- launch command resolution -------------------------------------------
@@ -1818,8 +2363,73 @@ async function sha256File(filePath: string): Promise<string> {
   }
 }
 
-function isAbortError(error: unknown): boolean {
-  return error instanceof Error && error.name === 'AbortError'
+/** Locale-independent string ordering, so sorted choices never depend on the host. */
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/**
+ * Rewrites a shipped desktop entry (REQ-032): the first `Exec=` line becomes
+ * `execLine`, every `TryExec=` line is dropped, and every other line is kept
+ * verbatim. When the entry has no `Exec=` line, one is inserted directly after
+ * the `[Desktop Entry]` header.
+ */
+function rewriteDesktopEntry(content: string, execLine: string): string {
+  const kept: string[] = []
+  let replaced = false
+  for (const line of content.split('\n')) {
+    if (line.startsWith('TryExec=')) continue
+    if (!replaced && line.startsWith('Exec=')) {
+      kept.push(execLine)
+      replaced = true
+      continue
+    }
+    kept.push(line)
+  }
+  if (!replaced) {
+    const header = kept.findIndex((line) => line.trim() === '[Desktop Entry]')
+    kept.splice(header >= 0 ? header + 1 : 0, 0, execLine)
+  }
+  return kept.join('\n')
+}
+
+/**
+ * Lists every entry extracted under `root`, recording what the archive
+ * classifier needs: whether it is a regular file (not a directory or symlink,
+ * both of which are recorded so a zip can reject them) and whether its mode
+ * carries an execute bit. Paths are relative to `root` with the platform
+ * separator, which is `/` on the supported platform.
+ */
+async function listExtractedEntries(
+  root: string,
+  current: string = root
+): Promise<ExtractedEntry[]> {
+  const found: ExtractedEntry[] = []
+  let entries
+  try {
+    entries = await fs.readdir(current, { withFileTypes: true })
+  } catch {
+    return found
+  }
+  for (const entry of entries) {
+    const absolutePath = path.join(current, entry.name)
+    const relativePath = path.relative(root, absolutePath)
+    if (entry.isDirectory()) {
+      found.push({ relativePath, absolutePath, regularFile: false, executable: false })
+      found.push(...(await listExtractedEntries(root, absolutePath)))
+      continue
+    }
+    let executable = false
+    if (entry.isFile()) {
+      try {
+        executable = ((await fs.stat(absolutePath)).mode & 0o111) !== 0
+      } catch {
+        // An entry whose mode cannot be read counts as not executable.
+      }
+    }
+    found.push({ relativePath, absolutePath, regularFile: entry.isFile(), executable })
+  }
+  return found
 }
 
 /**

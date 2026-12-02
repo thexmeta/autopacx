@@ -218,7 +218,14 @@ export class SourceForgeReleaseSource implements ReleaseSource {
   /** Issues a GET with an `AbortController`-enforced timeout. */
   private async request(url: string): Promise<HttpResponse> {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const timer = setTimeout(() => {
+      // A throwing abort listener is re-dispatched by Node as a process-level
+      // uncaughtException, which kills the main process; the body swallows the
+      // throw here and reports it instead of letting it escape.
+      try { controller.abort() } catch (error) {
+        console.error(`Ignored error aborting request to ${url}: ${String(error)}`)
+      }
+    }, this.timeoutMs)
     try {
       return await this.http.request(url, {
         method: 'GET',

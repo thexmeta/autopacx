@@ -4,8 +4,14 @@
 import { join } from 'node:path'
 import { app, BrowserWindow, safeStorage } from 'electron'
 import { APP_DISPLAY_NAME } from '@core/index'
-import { registerIpcHandlers, emitToWindow, type IpcRegistrationDeps } from './ipc'
+import {
+  allowedOriginsForRenderer,
+  emitToWindow,
+  registerIpcHandlers,
+  type IpcRegistrationDeps
+} from './ipc'
 import { createAppService, createDebService } from './ipc-handlers'
+import { registerInspectArchiveChannel } from './inspect-archive-channel'
 import { applySecurityPolicy } from './security'
 import { reconcileAtStartup, waitForRendererReady } from './startup-reconcile'
 import { JsonStore } from './store/json-store'
@@ -31,6 +37,17 @@ function optionalStringSetting(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value : undefined
 }
 
+// Last line of defence. An uncaught error or a rejected promise nobody awaited
+// must not tear the main process down (Electron would exit, and the renderer
+// would lose every window): log it and keep serving. Rethrowing here would
+// resume Node's default fatal handling, so we deliberately do not.
+process.on('uncaughtException', (error) => {
+  console.error('Uncaught exception in the main process:', error)
+})
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection in the main process:', reason)
+})
+
 function createWindow(deps: IpcRegistrationDeps): BrowserWindow {
   const mainWindow = new BrowserWindow({
     width: 1380,
@@ -46,6 +63,7 @@ function createWindow(deps: IpcRegistrationDeps): BrowserWindow {
 
   applySecurityPolicy(mainWindow)
   registerIpcHandlers(mainWindow, deps)
+  registerInspectArchiveChannel(mainWindow, deps.installer, allowedOriginsForRenderer())
 
   mainWindow.once('ready-to-show', () => {
     mainWindow.show()

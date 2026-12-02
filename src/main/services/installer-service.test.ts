@@ -18,11 +18,18 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { Readable } from 'node:stream'
+import { EnvHttpProxyAgent } from 'undici'
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { InstallType } from '@core/models/install-type'
 import { TrackedApp } from '@core/models/tracked-app'
 import { TrackedDebPackage } from '@core/models/tracked-deb-package'
-import { InstallerService } from './installer-service'
+import {
+  createNodeDownloadClient,
+  DownloadError,
+  InstallerService,
+  InstallFailure,
+  isRetryableFetchError
+} from './installer-service'
 import { AUTOPACX_HELPER_PATH } from './privileged-helper'
 import type {
   DetachedProcess,
@@ -126,7 +133,7 @@ function referenceFnv1a(input: string): string {
 describe('InstallerService.identifyAssetType', () => {
   const service = new InstallerService()
 
-  it('maps archive suffixes to binary because they carry an extractable payload', () => {
+  it('maps archive suffixes to appFolder so the install flow can inspect the contents', () => {
     for (const name of [
       'tool.tar.gz',
       'tool.tgz',
@@ -135,9 +142,10 @@ describe('InstallerService.identifyAssetType', () => {
       'tool.tar.bz2',
       'tool.tbz2',
       'tool.tar.zst',
-      'tool.zip'
+      'tool.zip',
+      'Tool.ZIP'
     ]) {
-      expect(service.identifyAssetType(name), name).toBe(InstallType.binary)
+      expect(service.identifyAssetType(name), name).toBe(InstallType.appFolder)
     }
   })
 
@@ -231,6 +239,441 @@ describe('InstallerService.identifyAssetType', () => {
 
     expect(service.identifyAssetType('launched-tool', { app })).toBe(InstallType.binary)
     expect(service.identifyAssetType('pkg-tool', { app })).toBe(InstallType.binary)
+  })
+})
+
+describe('InstallerService.inspectArchive', () => {
+  const service = new InstallerService()
+  let tmp: string
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-inspect-test-'))
+  })
+
+  afterEach(async () => {
+    try {
+      await chmodRecursive(tmp, 0o755)
+      await rm(tmp, { recursive: true, force: true })
+    } catch {
+      // Best effort cleanup.
+    }
+  })
+
+  it('classifies a tar archive as appFolder and lists its executable binaries sorted', async () => {
+    const tool = await makeElf(join(tmp, 'mytool'))
+    const plugin = await makeElf(join(tmp, 'plugin'))
+    const archive = makeArchive(tmp, 'app.tar.gz', [
+      { path: 'bin/mytool', content: await readFile(tool), mode: 0o755 },
+      { path: 'bin/plugin', content: await readFile(plugin), mode: 0o644 },
+      { path: 'docs/README', content: 'not a binary', mode: 0o644 }
+    ])
+
+    const result = await service.inspectArchive(archive)
+
+    expect(result.installType).toBe(InstallType.appFolder)
+    expect(result.binaries).toEqual(['bin/mytool', 'bin/plugin'])
+  }, 20_000)
+
+  it('classifies a zip of root-level executable binaries as binary and lists every entry', async () => {
+    const tool = await makeElf(join(tmp, 'ztool'))
+    const helper = await makeElf(join(tmp, 'zhelper'))
+    const archive = makeArchive(
+      tmp,
+      'bins.zip',
+      [
+        { path: 'tool', content: await readFile(tool), mode: 0o755 },
+        { path: 'helper', content: await readFile(helper), mode: 0o755 }
+      ],
+      'zip'
+    )
+
+    const result = await service.inspectArchive(archive)
+
+    expect(result.installType).toBe(InstallType.binary)
+    expect(result.binaries).toEqual(['helper', 'tool'])
+  }, 20_000)
+
+  it('classifies a zip holding a directory as appFolder and keeps only the executables', async () => {
+    const tool = await makeElf(join(tmp, 'dtool'))
+    const archive = makeArchive(
+      tmp,
+      'nested.zip',
+      [{ path: 'bin/tool', content: await readFile(tool), mode: 0o755 }],
+      'zip'
+    )
+
+    const result = await service.inspectArchive(archive)
+
+    expect(result.installType).toBe(InstallType.appFolder)
+    expect(result.binaries).toEqual(['bin/tool'])
+  }, 20_000)
+
+  it('classifies a zip holding a non-executable file as appFolder', async () => {
+    const tool = await makeElf(join(tmp, 'ntool'))
+    const archive = makeArchive(
+      tmp,
+      'mixed.zip',
+      [
+        { path: 'tool', content: await readFile(tool), mode: 0o755 },
+        { path: 'notes.txt', content: 'release notes', mode: 0o644 }
+      ],
+      'zip'
+    )
+
+    const result = await service.inspectArchive(archive)
+
+    expect(result.installType).toBe(InstallType.appFolder)
+    expect(result.binaries).toEqual(['tool'])
+  }, 20_000)
+
+  it('falls back to appFolder with no binaries and never throws on a corrupt archive', async () => {
+    const archive = join(tmp, 'corrupt.zip')
+    await writeFile(archive, 'this is not a zip file at all')
+
+    await expect(service.inspectArchive(archive)).resolves.toEqual({
+      installType: InstallType.appFolder,
+      binaries: []
+    })
+  }, 20_000)
+})
+
+describe('InstallerService.installPackage appFolder', () => {
+  let service: InstallerService
+  let tmp: string
+  let appData: string
+  let recorded: string[][]
+  let stagedDesktop: string | null
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-appfolder-test-'))
+    appData = join(tmp, 'appdata')
+    await mkdir(appData)
+    recorded = []
+    stagedDesktop = null
+    service = new InstallerService({
+      appSupportDirectory: async () => appData,
+      helperInstalled: async () => true
+    })
+    // No pkexec in a test: record the argv and capture the staged .desktop while
+    // the privileged call would have read it.
+    service.privilegedProcessRunner = async (executable, args) => {
+      recorded.push([executable, ...args])
+      if (args[1] === 'appfolder-install') stagedDesktop = await readFile(args[4] ?? '', 'utf8')
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+  })
+
+  afterEach(async () => {
+    try {
+      await chmodRecursive(tmp, 0o755)
+      await rm(tmp, { recursive: true, force: true })
+    } catch {
+      // Best effort cleanup.
+    }
+  })
+
+  async function appFolderArchive(name: string, entries: readonly ArchiveEntry[]): Promise<string> {
+    return makeArchive(tmp, name, entries)
+  }
+
+  it('rejects an invalid folder name before any privileged call', async () => {
+    const tool = await makeElf(join(tmp, 'app-bin'))
+    const archive = await appFolderArchive('app.tar.gz', [
+      { path: 'bin/app', content: await readFile(tool), mode: 0o755 }
+    ])
+
+    for (const folderName of ['../x', 'a/b', '-foo', '', 'a..b']) {
+      await expect(
+        service.installPackage(archive, InstallType.appFolder, { folderName })
+      ).rejects.toBeInstanceOf(InstallFailure)
+      expect(recorded, folderName).toEqual([])
+    }
+  }, 20_000)
+
+  it('extracts to /opt/<name>, links the primary into /usr/bin and writes the .desktop entry', async () => {
+    const tool = await makeElf(join(tmp, 'app-bin'))
+    const archive = await appFolderArchive('app.tar.gz', [
+      { path: 'bin/my-app', content: await readFile(tool), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'my-app'
+    })
+
+    expect(result).toEqual({
+      launchCommand: '/opt/my-app/bin/my-app',
+      packageName: null,
+      selectedBinaries: ['bin/my-app'],
+      linkPaths: ['/usr/bin/my-app']
+    })
+
+    const argv = recorded.at(-1)
+    expect(argv?.slice(0, 3)).toEqual(['pkexec', HELPER, 'appfolder-install'])
+    expect(argv?.[3]).toBe(archive)
+    expect(argv?.[4]).toBe('/opt/my-app')
+    expect(argv?.[5]?.startsWith(join(appData, 'staging') + '/')).toBe(true)
+    expect(argv?.[6]).toBe('/usr/share/applications/my-app.desktop')
+    expect(argv?.slice(7)).toEqual(['bin/my-app', '/usr/bin/my-app'])
+
+    expect(stagedDesktop).toContain('Exec=/opt/my-app/bin/my-app %U')
+    // The download is consumed once the privileged install succeeded.
+    expect(await exists(archive)).toBe(false)
+  }, 20_000)
+
+  it('rewrites the first Exec of a shipped .desktop and drops TryExec, keeping other lines', async () => {
+    const tool = await makeElf(join(tmp, 'app-bin'))
+    const shipped = [
+      '[Desktop Entry]',
+      'Type=Application',
+      'Name=My App',
+      'Exec=old %F',
+      'TryExec=oldtool',
+      'Icon=myapp',
+      'Terminal=false',
+      ''
+    ].join('\n')
+    const archive = await appFolderArchive('desktop.tar.gz', [
+      { path: 'MyApp/myapp', content: await readFile(tool), mode: 0o755 },
+      { path: 'MyApp/myapp.desktop', content: shipped, mode: 0o644 }
+    ])
+
+    await service.installPackage(archive, InstallType.appFolder, { folderName: 'my-app' })
+
+    expect(stagedDesktop).toBe(
+      [
+        '[Desktop Entry]',
+        'Type=Application',
+        'Name=My App',
+        'Exec=/opt/my-app/MyApp/myapp %U',
+        'Icon=myapp',
+        'Terminal=false',
+        ''
+      ].join('\n')
+    )
+    expect(stagedDesktop).not.toContain('TryExec=')
+  }, 20_000)
+
+  it('fails without extracting or calling the helper when the archive holds no executable', async () => {
+    const archive = await appFolderArchive('docs.tar.gz', [
+      { path: 'README.md', content: '# docs', mode: 0o644 }
+    ])
+
+    await expect(
+      service.installPackage(archive, InstallType.appFolder, { folderName: 'docs' })
+    ).rejects.toThrow('No executable binary found in archive')
+
+    expect(recorded).toEqual([])
+    expect(await exists(archive)).toBe(true)
+  }, 20_000)
+
+  it('requires a selection when the archive holds more than one executable', async () => {
+    const one = await makeElf(join(tmp, 'one'))
+    const two = await makeElf(join(tmp, 'two'))
+    const archive = await appFolderArchive('multi.tar.gz', [
+      { path: 'bin/one', content: await readFile(one), mode: 0o755 },
+      { path: 'bin/two', content: await readFile(two), mode: 0o755 }
+    ])
+
+    await expect(
+      service.installPackage(archive, InstallType.appFolder, { folderName: 'multi' })
+    ).rejects.toThrow('Binary selection required')
+
+    expect(recorded).toEqual([])
+    expect(await exists(archive)).toBe(true)
+  }, 20_000)
+
+  it('installs the selected binaries with one symlink each, primary driving the folder link', async () => {
+    const one = await makeElf(join(tmp, 'one'))
+    const two = await makeElf(join(tmp, 'two'))
+    const three = await makeElf(join(tmp, 'three'))
+    const archive = await appFolderArchive('pick.tar.gz', [
+      { path: 'bin/one', content: await readFile(one), mode: 0o755 },
+      { path: 'bin/two', content: await readFile(two), mode: 0o755 },
+      { path: 'bin/three', content: await readFile(three), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'pick',
+      selectedBinaries: ['bin/three', 'bin/one']
+    })
+
+    expect(result.launchCommand).toBe('/opt/pick/bin/one')
+    expect(recorded.at(-1)?.slice(7)).toEqual([
+      'bin/one',
+      '/usr/bin/pick',
+      'bin/three',
+      '/usr/bin/three'
+    ])
+    // The exact on-disk links are returned, so an uninstall can pass them back
+    // verbatim instead of re-deriving names that depend on the archive.
+    expect(result.linkPaths).toEqual(['/usr/bin/pick', '/usr/bin/three'])
+  }, 20_000)
+
+  it('rejects a selection naming a binary the archive does not ship', async () => {
+    const one = await makeElf(join(tmp, 'one'))
+    const two = await makeElf(join(tmp, 'two'))
+    const archive = await appFolderArchive('bad.tar.gz', [
+      { path: 'bin/one', content: await readFile(one), mode: 0o755 },
+      { path: 'bin/two', content: await readFile(two), mode: 0o755 }
+    ])
+
+    await expect(
+      service.installPackage(archive, InstallType.appFolder, {
+        folderName: 'bad',
+        selectedBinaries: ['bin/one', 'bin/missing']
+      })
+    ).rejects.toBeInstanceOf(InstallFailure)
+
+    expect(recorded).toEqual([])
+  }, 20_000)
+
+  it('falls back to the archive selection when a record-sourced selection misses the archive', async () => {
+    // An update re-runs install with the PREVIOUS release's relpaths. The new
+    // release renamed them, so replaying the stale list must not hard-fail the
+    // update: the missing entries are dropped and the rest of the archive is
+    // used instead (single-binary archives auto-select).
+    const only = await makeElf(join(tmp, 'renamed'))
+    const archive = await appFolderArchive('renamed.tar.gz', [
+      { path: 'bin/renamed', content: await readFile(only), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'renamed',
+      selectedBinaries: ['bin/old-name'],
+      selectionFromRecord: true
+    })
+
+    expect(result.launchCommand).toBe('/opt/renamed/bin/renamed')
+    expect(result.linkPaths).toEqual(['/usr/bin/renamed'])
+  }, 20_000)
+})
+
+describe('InstallerService.uninstallPackage appFolder', () => {
+  let service: InstallerService
+  let tmp: string
+  let appData: string
+  let recorded: string[][]
+
+  function appFolderApp(init: {
+    launchCommand?: string | null
+    targetPath?: string | null
+    linkPaths?: string[]
+  }): TrackedApp {
+    return new TrackedApp({
+      repoOwner: 'owner',
+      repoName: 'my-app',
+      displayName: 'My App',
+      installType: InstallType.appFolder,
+      launchCommand: init.launchCommand ?? null,
+      targetPath: init.targetPath ?? null,
+      linkPaths: init.linkPaths,
+      createdAt: new Date(2024, 0, 1)
+    })
+  }
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-appfolder-uninstall-'))
+    appData = join(tmp, 'appdata')
+    await mkdir(appData)
+    recorded = []
+    service = new InstallerService({
+      appSupportDirectory: async () => appData,
+      helperInstalled: async () => true
+    })
+    service.privilegedProcessRunner = async (executable, args) => {
+      recorded.push([executable, ...args])
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+  })
+
+  afterEach(async () => {
+    try {
+      await chmodRecursive(tmp, 0o755)
+      await rm(tmp, { recursive: true, force: true })
+    } catch {
+      // Best effort cleanup.
+    }
+  })
+
+  it('removes the folder, desktop entry and primary symlink recorded by the install', async () => {
+    // Shaped exactly as AppService persists an appFolder install: the /opt
+    // folder root in targetPath, the launcher under it, the linked binaries.
+    await service.uninstallPackage(
+      appFolderApp({ targetPath: '/opt/my-app', launchCommand: '/opt/my-app/bin/my-app' })
+    )
+
+    expect(recorded).toEqual([
+      [
+        'pkexec',
+        HELPER,
+        'appfolder-remove',
+        '/opt/my-app',
+        '/usr/share/applications/my-app.desktop',
+        '/usr/bin/my-app'
+      ]
+    ])
+  }, 20_000)
+
+  it('derives the folder from targetPath and tolerates already-missing files', async () => {
+    await expect(
+      service.uninstallPackage(appFolderApp({ targetPath: '/opt/my-app' }))
+    ).resolves.toBeUndefined()
+
+    expect(recorded.at(-1)?.slice(2)).toEqual([
+      'appfolder-remove',
+      '/opt/my-app',
+      '/usr/share/applications/my-app.desktop',
+      '/usr/bin/my-app'
+    ])
+  }, 20_000)
+
+  it('passes every persisted link path verbatim, so extra multi-binary links are removed', async () => {
+    // A 3-binary install created three links: the primary folder link plus one
+    // per extra binary. Only the primary is derivable from the record, so the
+    // full list is what was persisted at install time (r1-critical fix).
+    await service.uninstallPackage(
+      appFolderApp({
+        targetPath: '/opt/multi',
+        launchCommand: '/opt/multi/bin/a',
+        linkPaths: ['/usr/bin/multi', '/usr/bin/b', '/usr/bin/c']
+      })
+    )
+
+    expect(recorded.at(-1)?.slice(2)).toEqual([
+      'appfolder-remove',
+      '/opt/multi',
+      '/usr/share/applications/multi.desktop',
+      '/usr/bin/multi',
+      '/usr/bin/b',
+      '/usr/bin/c'
+    ])
+  }, 20_000)
+
+  it('refuses when no installed path is stored and makes no privileged call', async () => {
+    await expect(service.uninstallPackage(appFolderApp({}))).rejects.toThrow(
+      'no installed path is stored'
+    )
+
+    expect(recorded).toEqual([])
+  })
+
+  it('never derives the folder from the launch command when targetPath is unset', async () => {
+    // T10: the record's targetPath is the ONLY source. A row persisted before
+    // targetPath was stored must fail loudly rather than silently remove a
+    // folder guessed from the launch command.
+    await expect(
+      service.uninstallPackage(appFolderApp({ launchCommand: '/opt/my-app/bin/my-app' }))
+    ).rejects.toThrow('Cannot uninstall this app: no installed path is stored for this app.')
+
+    expect(recorded).toEqual([])
+  })
+
+  it('rejects a targetPath that is not the /opt folder itself and makes no privileged call', async () => {
+    await expect(
+      service.uninstallPackage(appFolderApp({ targetPath: '/usr/local/bin/tool' }))
+    ).rejects.toThrow('Cannot uninstall this app: no installed path is stored for this app.')
+
+    expect(recorded).toEqual([])
   })
 })
 
@@ -602,6 +1045,588 @@ describe('InstallerService.downloadFile transport limits', () => {
 
     expect(await exists(file)).toBe(true)
     expect((await readFile(file)).length).toBe(512)
+  })
+
+  it('surfaces the real network cause instead of a bare "fetch failed"', async () => {
+    const cause = Object.assign(new Error('getaddrinfo ENOTFOUND host'), { code: 'ENOTFOUND' })
+    service.httpClientFactory = () =>
+      clientReturning(async () => {
+        throw new TypeError('fetch failed', { cause })
+      })
+
+    const failure = await service
+      .downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+      .then(() => null)
+      .catch((error: unknown) => error)
+
+    expect(failure).toBeInstanceOf(DownloadError)
+    const downloadError = failure as DownloadError
+    expect(downloadError.message).toMatch(/^Download failed: .+ \(.+\)$/)
+    expect(downloadError.message).toContain('ENOTFOUND')
+    expect(downloadError.cause).toBeDefined()
+    expect(downloadError.retryable).toBe(true)
+  })
+
+  it('keeps HTTP status failures as a plain Error, not a DownloadError', async () => {
+    service.httpClientFactory = () =>
+      clientReturning(async () => bodyResponse(new Uint8Array(0), { statusCode: 404 }))
+
+    const failure = await service
+      .downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+      .then(() => null)
+      .catch((error: unknown) => error)
+
+    expect(failure).not.toBeInstanceOf(DownloadError)
+    expect((failure as Error).message).toBe('Failed to download file: 404')
+  })
+})
+
+describe('InstallerService.downloadFile retry and backoff', () => {
+  let service: InstallerService
+  let tmp: string
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-dl-retry-test-'))
+    service = new InstallerService({
+      appSupportDirectory: async () => tmp,
+      maxDownloadBytes: 1024,
+      // Tiny per-attempt timeout: the three-attempt timeout ladder then runs in
+      // real time instead of under fake timers, which stall libuv file I/O.
+      downloadTimeoutMs: 40
+    })
+  })
+
+  afterEach(async () => {
+    vi.useRealTimers()
+    await rm(tmp, { recursive: true, force: true })
+  })
+
+  function downloaded(name: string): string {
+    return join(tmp, 'downloads', name)
+  }
+
+  function bodyResponse(body: Uint8Array, statusCode = 200): DownloadStreamedResponse {
+    async function* generate(): AsyncGenerator<Uint8Array> {
+      yield body
+    }
+    return { statusCode, headers: {}, contentLength: body.length, isRedirect: false, stream: generate() }
+  }
+
+  function retryableError(): Error {
+    return Object.assign(new Error('connection reset'), { code: 'ECONNRESET' })
+  }
+
+  /** A client whose n-th send is decided by `outcomes`; records every call. */
+  function scriptedClient(
+    outcomes: Array<Error | DownloadStreamedResponse>
+  ): { client: DownloadHttpClient; send: Mock } {
+    let index = 0
+    const send = vi.fn(async () => {
+      const outcome = outcomes[Math.min(index, outcomes.length - 1)]
+      index += 1
+      if (outcome instanceof Error) throw outcome
+      return outcome
+    })
+    return { client: { send }, send }
+  }
+
+  /**
+   * Waits (in real time) until `send` has been called `count` times, yielding so
+   * the download reaches its backoff sleep.
+   */
+  async function waitForCalls(send: Mock, count: number): Promise<void> {
+    for (let turn = 0; turn < 1000; turn++) {
+      if (send.mock.calls.length >= count) return
+      await new Promise((resolve) => setTimeout(resolve, 1))
+    }
+    throw new Error(`send was not called ${count} times`)
+  }
+
+  it('reuses one download client across every attempt', async () => {
+    const { client } = scriptedClient([
+      retryableError(),
+      retryableError(),
+      bodyResponse(new Uint8Array(8).fill(3))
+    ])
+    let built = 0
+    service.httpClientFactory = () => {
+      built += 1
+      return client
+    }
+
+    await service.downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+
+    expect(built).toBe(1)
+  })
+
+  it('writes the file when the client fails twice then succeeds', async () => {
+    const { client, send } = scriptedClient([
+      retryableError(),
+      retryableError(),
+      bodyResponse(new Uint8Array(8).fill(3))
+    ])
+    service.httpClientFactory = () => client
+
+    const file = await service.downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+
+    expect(send).toHaveBeenCalledTimes(3)
+    expect((await readFile(file)).equals(Buffer.alloc(8, 3))).toBe(true)
+  }, 20_000)
+
+  it('calls send exactly three times and rejects with a DownloadError when every attempt is retryable', async () => {
+    const { client, send } = scriptedClient([retryableError()])
+    service.httpClientFactory = () => client
+
+    const failure = await service
+      .downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+      .then(() => null)
+      .catch((error: unknown) => error)
+
+    expect(send).toHaveBeenCalledTimes(3)
+    expect(failure).toBeInstanceOf(DownloadError)
+  }, 20_000)
+
+  it('fails after a single call on a non-retryable error', async () => {
+    const { client, send } = scriptedClient([
+      Object.assign(new Error('altname'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' })
+    ])
+    service.httpClientFactory = () => client
+
+    const failure = await service
+      .downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+      .then(() => null)
+      .catch((error: unknown) => error)
+
+    expect(send).toHaveBeenCalledTimes(1)
+    // A non-retryable transport failure is surfaced as a plain Error, not a
+    // DownloadError wrapper (no retry happened, nothing transient to label).
+    expect((failure as Error).message).toBe('altname')
+  })
+
+  it('retries a 503 response and honours its Retry-After', async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({
+        statusCode: 503,
+        headers: { 'retry-after': '3' },
+        contentLength: null,
+        isRedirect: false,
+        stream: emptyStream()
+      })
+      .mockResolvedValueOnce(bodyResponse(new Uint8Array(4).fill(9)))
+    service.httpClientFactory = () => ({ send })
+
+    const pending = service.downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+    // Real time until the first attempt lands, then the 3s wait is in flight.
+    await waitForCalls(send, 1)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    // Retry-After 3s is honoured: ~2.6s elapsed is too early, the rest is not.
+    await new Promise((resolve) => setTimeout(resolve, 2_600))
+    expect(send).toHaveBeenCalledTimes(1)
+
+    const file = await pending
+    expect(send).toHaveBeenCalledTimes(2)
+    expect((await readFile(file)).equals(Buffer.alloc(4, 9))).toBe(true)
+  }, 20_000)
+
+  it('leaves no partial file behind when every attempt fails', async () => {
+    // First attempt writes part of a body then drops; the rest fail to connect.
+    let calls = 0
+    service.httpClientFactory = () => ({
+      async send() {
+        calls += 1
+        if (calls === 1) {
+          async function* generate(): AsyncGenerator<Uint8Array> {
+            yield new Uint8Array(4).fill(1)
+            throw retryableError()
+          }
+          return {
+            statusCode: 200,
+            headers: {},
+            contentLength: null,
+            isRedirect: false,
+            stream: generate()
+          }
+        }
+        throw retryableError()
+      }
+    })
+
+    await service
+      .downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+      .then(() => null)
+      .catch((error: unknown) => error)
+
+    expect(await exists(downloaded('tool.tar.gz'))).toBe(false)
+  }, 20_000)
+
+  it('honours Retry-After on a 429 instead of the exponential delay', async () => {
+    const send = vi.fn()
+    send.mockImplementationOnce(async () => ({
+      statusCode: 429,
+      headers: { 'retry-after': '5' },
+      contentLength: null,
+      isRedirect: false,
+      stream: emptyStream()
+    }))
+    send.mockImplementationOnce(async () => bodyResponse(new Uint8Array(4).fill(2)))
+    service.httpClientFactory = () => ({ send })
+
+    const pending = service.downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+    await waitForCalls(send, 1)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    // Retry-After 5s is honoured: the ~1s exponential delay is over, 5s is not.
+    await new Promise((resolve) => setTimeout(resolve, 4_400))
+    expect(send).toHaveBeenCalledTimes(1)
+
+    const file = await pending
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(await exists(file)).toBe(true)
+  }, 20_000)
+
+  it('slow body completes without abort even when downloadTimeoutMs is tiny', async () => {
+    // A download must finish on its own schedule: no wall-clock timer may abort
+    // it. The body takes ~8x the configured downloadTimeoutMs (40ms), so a
+    // surviving per-attempt timer would abort it and this test would fail.
+    const chunks = 8
+    const usedSignals: AbortSignal[] = []
+    const send = vi.fn(async (_url: string, signal: AbortSignal) => {
+      // Captured before the body starts so the assertion reads the signal the
+      // download actually used (an aborted read would already have thrown below).
+      usedSignals.push(signal)
+      async function* generate(): AsyncGenerator<Uint8Array> {
+        for (let index = 0; index < chunks; index++) {
+          await new Promise((resolve) => setTimeout(resolve, 40))
+          yield new Uint8Array(8).fill(index + 1)
+        }
+      }
+      return {
+        statusCode: 200,
+        headers: {},
+        contentLength: chunks * 8,
+        isRedirect: false,
+        stream: generate()
+      }
+    })
+    service.httpClientFactory = () => ({ send })
+
+    const file = await service.downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(usedSignals).toHaveLength(1)
+    expect(usedSignals[0].aborted).toBe(false)
+    const expected = Buffer.concat(
+      Array.from({ length: chunks }, (_, index) => Buffer.alloc(8, index + 1))
+    )
+    expect((await readFile(file)).equals(expected)).toBe(true)
+  }, 20_000)
+
+  it('does not emit uncaughtException when an abort listener throws', async () => {
+    // The crash under test: a throwing abort listener is re-dispatched by Node
+    // as a process-level uncaughtException (verified on Node 24: abort()
+    // returns normally, the listener's throw surfaces via process.nextTick).
+    // With a per-attempt timer the listener would fire and crash the process,
+    // so a zero count here proves no wall-clock abort tick is installed.
+    const uncaught: unknown[] = []
+    const countUncaught = (error: unknown): void => {
+      uncaught.push(error)
+    }
+    process.on('uncaughtException', countUncaught)
+    try {
+      const send = vi.fn(async (_url: string, signal: AbortSignal) => {
+        signal.addEventListener('abort', () => {
+          throw new Error('abort listener boom')
+        })
+        async function* generate(): AsyncGenerator<Uint8Array> {
+          for (let index = 0; index < 4; index++) {
+            await new Promise((resolve) => setTimeout(resolve, 20))
+            yield new Uint8Array(8).fill(1)
+          }
+        }
+        return {
+          statusCode: 200,
+          headers: {},
+          contentLength: 32,
+          isRedirect: false,
+          stream: generate()
+        }
+      })
+      service.httpClientFactory = () => ({ send })
+
+      const file = await service.downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+      // Let any deferred (nextTick) listener throw reach the process handler.
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      expect(uncaught).toHaveLength(0)
+      expect((await readFile(file)).length).toBe(32)
+    } finally {
+      process.off('uncaughtException', countUncaught)
+    }
+  }, 20_000)
+
+  it('retries a transient status, then gives up with a plain status Error', async () => {
+    const { client, send } = scriptedClient([
+      bodyResponse(new Uint8Array(0), 500),
+      bodyResponse(new Uint8Array(0), 502),
+      bodyResponse(new Uint8Array(0), 504)
+    ])
+    service.httpClientFactory = () => client
+
+    // The status ladder is the exponential one (1s + jitter, then 2s + jitter).
+    const failure = await service
+      .downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+      .then(() => null)
+      .catch((error: unknown) => error)
+
+    expect(send).toHaveBeenCalledTimes(3)
+    expect(failure).not.toBeInstanceOf(DownloadError)
+    expect((failure as Error).message).toBe('Failed to download file: 504')
+  }, 20_000)
+})
+
+describe('InstallerService.downloadFile client release', () => {
+  // The client is built once per download and released in a finally, so a
+  // pooled/proxied transport is closed on every exit path — success, a retry
+  // give-up, a fatal status, or a timeout. Each test records close() and
+  // asserts exactly one call, which turns red if the finally is removed.
+  let service: InstallerService
+  let tmp: string
+  let close: Mock<() => void>
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-dl-close-test-'))
+    service = new InstallerService({
+      appSupportDirectory: async () => tmp,
+      maxDownloadBytes: 1024,
+      // Tiny per-attempt timeout so the timeout give-up runs in real time.
+      downloadTimeoutMs: 40
+    })
+    close = vi.fn()
+  })
+
+  afterEach(async () => {
+    await rm(tmp, { recursive: true, force: true })
+  })
+
+  function bodyResponse(body: Uint8Array, statusCode = 200): DownloadStreamedResponse {
+    async function* generate(): AsyncGenerator<Uint8Array> {
+      yield body
+    }
+    return {
+      statusCode,
+      headers: {},
+      contentLength: body.length,
+      isRedirect: false,
+      stream: generate()
+    }
+  }
+
+  function retryableError(): Error {
+    return Object.assign(new Error('connection reset'), { code: 'ECONNRESET' })
+  }
+
+  /** A close-recording client whose send is decided by `outcomes`. */
+  function closingClient(
+    send: Mock
+  ): { client: DownloadHttpClient; send: Mock } {
+    return { client: { send, close }, send }
+  }
+
+  it('releases the client exactly once when the download succeeds', async () => {
+    const send = vi.fn(async () => bodyResponse(new Uint8Array(8).fill(3)))
+    service.httpClientFactory = () => closingClient(send).client
+
+    await service.downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+
+    expect(close).toHaveBeenCalledTimes(1)
+  }, 20_000)
+
+  it('releases the client exactly once when a retryable network failure gives up', async () => {
+    const send = vi.fn(async () => {
+      throw retryableError()
+    })
+    service.httpClientFactory = () => closingClient(send).client
+
+    await service
+      .downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+      .then(() => null)
+      .catch((error: unknown) => error)
+
+    expect(send).toHaveBeenCalledTimes(3)
+    expect(close).toHaveBeenCalledTimes(1)
+  }, 20_000)
+
+  it('releases the client exactly once when a non-retryable status fails the download', async () => {
+    const send = vi.fn(async () => bodyResponse(new Uint8Array(0), 404))
+    service.httpClientFactory = () => closingClient(send).client
+
+    await service
+      .downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+      .then(() => null)
+      .catch((error: unknown) => error)
+
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(close).toHaveBeenCalledTimes(1)
+  })
+
+  it('releases the client exactly once when a non-retryable TLS failure gives up', async () => {
+    const send = vi.fn(async () => {
+      throw Object.assign(new Error('altname'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' })
+    })
+    service.httpClientFactory = () => closingClient(send).client
+
+    const failure = await service
+      .downloadFile('https://good.test/tool.tar.gz', 'tool.tar.gz')
+      .then(() => null)
+      .catch((error: unknown) => error)
+
+    // A scheduled timeout is an abort, and an abort is retried; the give-up
+    // paths that skip the retry ladder are the fatal ones like a TLS mismatch.
+    expect(send).toHaveBeenCalledTimes(1)
+    expect((failure as Error).message).toBe('altname')
+    expect(close).toHaveBeenCalledTimes(1)
+  }, 20_000)
+})
+
+describe('createNodeDownloadClient proxy dispatcher', () => {
+  const PROXY_VARS = [
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'http_proxy',
+    'https_proxy',
+    'NO_PROXY',
+    'no_proxy'
+  ] as const
+
+  // The dispatcher's own close() is the observable that proves the agent exists
+  // and gets released; spying lets us keep the real fetch init shape untouched.
+  let closeSpy: Mock<() => Promise<void>>
+
+  beforeEach(() => {
+    closeSpy = vi.fn(async () => undefined)
+    vi.spyOn(EnvHttpProxyAgent.prototype, 'close').mockImplementation(closeSpy)
+    for (const name of PROXY_VARS) delete process.env[name]
+  })
+
+  afterEach(() => {
+    for (const name of PROXY_VARS) delete process.env[name]
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  function stubFetch(): Mock<typeof fetch> {
+    const response = new Response(null, { status: 200 })
+    const fake = vi.fn(async () => response) as unknown as Mock<typeof fetch>
+    vi.stubGlobal('fetch', fake)
+    return fake
+  }
+
+  function dispatcherOf(fake: Mock<typeof fetch>): unknown {
+    const init = fake.mock.calls[0]?.[1] as RequestInit & { dispatcher?: unknown }
+    return init.dispatcher
+  }
+
+  it('passes an EnvHttpProxyAgent dispatcher when HTTPS_PROXY is set', async () => {
+    process.env.HTTPS_PROXY = 'http://proxy.test:3128'
+    const fake = stubFetch()
+    const client = createNodeDownloadClient()
+
+    await client.send('https://example.test/tool.tar.gz', new AbortController().signal)
+
+    expect(dispatcherOf(fake)).toBeInstanceOf(EnvHttpProxyAgent)
+  })
+
+  it('passes a dispatcher for the lowercase http_proxy variant too', async () => {
+    process.env.http_proxy = 'http://proxy.test:3128'
+    const fake = stubFetch()
+    const client = createNodeDownloadClient()
+
+    await client.send('https://example.test/tool.tar.gz', new AbortController().signal)
+
+    expect(dispatcherOf(fake)).toBeInstanceOf(EnvHttpProxyAgent)
+  })
+
+  it('omits the dispatcher when no proxy env var is set', async () => {
+    const fake = stubFetch()
+    const client = createNodeDownloadClient()
+
+    await client.send('https://example.test/tool.tar.gz', new AbortController().signal)
+
+    expect(dispatcherOf(fake)).toBeUndefined()
+  })
+
+  it('reuses a single agent across calls within one client instance', async () => {
+    process.env.HTTPS_PROXY = 'http://proxy.test:3128'
+    const fake = stubFetch()
+    const client = createNodeDownloadClient()
+    const signal = new AbortController().signal
+
+    await client.send('https://example.test/a', signal)
+    await client.send('https://example.test/b', signal)
+
+    expect(fake).toHaveBeenCalledTimes(2)
+    expect(dispatcherOf(fake)).toBeInstanceOf(EnvHttpProxyAgent)
+    const secondInit = fake.mock.calls[1]?.[1] as RequestInit & { dispatcher?: unknown }
+    expect(secondInit.dispatcher).toBe(dispatcherOf(fake))
+    expect(EnvHttpProxyAgent.prototype.close).not.toHaveBeenCalled()
+  })
+
+  it('close() closes the agent when one was created', async () => {
+    process.env.HTTPS_PROXY = 'http://proxy.test:3128'
+    stubFetch()
+    const client = createNodeDownloadClient()
+    await client.send('https://example.test/tool.tar.gz', new AbortController().signal)
+
+    client.close?.()
+
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('close() is a no-op when no agent was created', () => {
+    stubFetch()
+    const client = createNodeDownloadClient()
+
+    expect(() => client.close?.()).not.toThrow()
+    expect(closeSpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('isRetryableFetchError', () => {
+  function errorWithCode(code: string): Error {
+    return Object.assign(new Error(code), { code })
+  }
+
+  it('treats transient network failures as retryable', () => {
+    for (const code of [
+      'ENOTFOUND',
+      'ECONNRESET',
+      'ECONNREFUSED',
+      'ETIMEDOUT',
+      'UND_ERR_CONNECT_TIMEOUT'
+    ]) {
+      expect(isRetryableFetchError(errorWithCode(code))).toBe(true)
+    }
+  })
+
+  it('treats timeout/abort errors as retryable via their name', () => {
+    expect(isRetryableFetchError(Object.assign(new Error('aborted'), { name: 'AbortError' }))).toBe(
+      true
+    )
+    expect(
+      isRetryableFetchError(Object.assign(new Error('timed out'), { name: 'TimeoutError' }))
+    ).toBe(true)
+  })
+
+  it('treats certificate/TLS failures as non-retryable', () => {
+    for (const code of [
+      'ERR_TLS_CERT_ALTNAME_INVALID',
+      'CERT_HAS_EXPIRED',
+      'DEPTH_ZERO_SELF_SIGNED_CERT'
+    ]) {
+      expect(isRetryableFetchError(errorWithCode(code))).toBe(false)
+    }
   })
 })
 

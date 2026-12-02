@@ -148,7 +148,10 @@ describe('GithubRepoResults', () => {
       getSettings: vi.fn().mockResolvedValue({
         hasGithubToken: false,
         default_architecture: 'amd64',
-        default_install_type: 'deb'
+        default_install_type: 'deb',
+        // Pinned so the seeded asset filter cannot depend on the dialog's
+        // settings query settling before or after the test edits the field.
+        default_asset_filter_pattern: '*.deb'
       }),
       addApp,
       installApp

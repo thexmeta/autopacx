@@ -310,7 +310,13 @@ export class PacstallRegistry implements PacstallRegistryLike {
     headers?: Readonly<Record<string, string>>
   ): Promise<HttpResponse> {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const timer = setTimeout(() => {
+      // A throwing abort listener is re-dispatched by Node as a process-level
+      // uncaughtException, which kills the main process; the body swallows it.
+      try { controller.abort() } catch (error) {
+        void this.debugLog('PacstallRegistry', `Ignored error aborting ${url}: ${String(error)}`)
+      }
+    }, this.timeoutMs)
     try {
       return await this.http.request(url, {
         method: 'GET',
