@@ -181,6 +181,272 @@ describe('AppService.install', () => {
     expect(h.getApps()[0]?.installedVersion).toBe('v2.0.0')
   })
 
+  it('forwards the app-folder folder name and binary selection to the installer', async () => {
+    const app = trackedApp({ installType: InstallType.appFolder })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'app.tar.gz',
+      downloadUrl: 'https://example.com/app.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/opt/my-app/bin/app',
+      packageName: null
+    })
+
+    await h.service.install(app, {
+      folderName: 'my-app',
+      selectedBinaries: ['bin/app', 'bin/helper']
+    })
+
+    expect(h.installer.installPackage).toHaveBeenCalledWith(
+      '/tmp/app.tar.gz',
+      InstallType.appFolder,
+      expect.objectContaining({
+        folderName: 'my-app',
+        selectedBinaries: ['bin/app', 'bin/helper']
+      })
+    )
+  })
+
+  it('reuses the stored /opt folder and primary binary when an appFolder update passes no options', async () => {
+    const app = trackedApp({
+      installType: InstallType.appFolder,
+      installedVersion: 'v1.0.0',
+      launchCommand: '/opt/my-app/bin/app'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'app.tar.gz',
+      downloadUrl: 'https://example.com/app.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/opt/my-app/bin/app',
+      packageName: null
+    })
+
+    await h.service.install(app, {})
+
+    expect(h.installer.installPackage).toHaveBeenCalledWith(
+      '/tmp/app.tar.gz',
+      InstallType.appFolder,
+      expect.objectContaining({
+        folderName: 'my-app',
+        selectedBinaries: ['bin/app']
+      })
+    )
+  })
+
+  it('reuses a stored /opt targetPath as the folder name on an appFolder update', async () => {
+    const app = trackedApp({ installType: InstallType.appFolder, targetPath: '/opt/my-app' })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'app.tar.gz',
+      downloadUrl: 'https://example.com/app.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/opt/my-app/bin/app',
+      packageName: null
+    })
+
+    await h.service.install(app, {})
+
+    expect(h.installer.installPackage).toHaveBeenCalledWith(
+      '/tmp/app.tar.gz',
+      InstallType.appFolder,
+      expect.objectContaining({ folderName: 'my-app' })
+    )
+  })
+
+  it('persists /opt/<folderName> as targetPath and the selected binaries on an appFolder install', async () => {
+    const app = trackedApp({ installType: InstallType.appFolder })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'app.tar.gz',
+      downloadUrl: 'https://example.com/app.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/opt/photo-app/bin/photo',
+      packageName: null
+    })
+
+    const updated = await h.service.install(app, {
+      folderName: 'photo-app',
+      selectedBinaries: ['bin/helper', 'bin/photo']
+    })
+
+    // Sorted, as the installer resolves them, and the folder is the /opt root.
+    expect(updated.targetPath).toBe('/opt/photo-app')
+    expect(updated.selectedBinaries).toEqual(['bin/helper', 'bin/photo'])
+    expect(h.getApps()[0]?.targetPath).toBe('/opt/photo-app')
+    expect(h.getApps()[0]?.selectedBinaries).toEqual(['bin/helper', 'bin/photo'])
+  })
+
+  it('persists the exact link paths the installer created', async () => {
+    const app = trackedApp({ installType: InstallType.appFolder })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'app.tar.gz',
+      downloadUrl: 'https://example.com/app.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/opt/multi/bin/helper',
+      packageName: null,
+      selectedBinaries: ['bin/helper', 'bin/photo'],
+      linkPaths: ['/usr/bin/photo', '/usr/bin/helper']
+    })
+
+    const updated = await h.service.install(app, {
+      folderName: 'photo',
+      selectedBinaries: ['bin/helper', 'bin/photo']
+    })
+
+    // Uninstall passes these verbatim, so every created link is removed.
+    expect(updated.linkPaths).toEqual(['/usr/bin/photo', '/usr/bin/helper'])
+    expect(h.getApps()[0]?.linkPaths).toEqual(['/usr/bin/photo', '/usr/bin/helper'])
+  })
+
+  it('keeps the stored selected binaries on an appFolder update that passes no options', async () => {
+    const app = trackedApp({
+      installType: InstallType.appFolder,
+      installedVersion: 'v1.0.0',
+      targetPath: '/opt/my-app',
+      launchCommand: '/opt/my-app/bin/app',
+      selectedBinaries: ['bin/app', 'bin/helper']
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'app.tar.gz',
+      downloadUrl: 'https://example.com/app.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/opt/my-app/bin/app',
+      packageName: null
+    })
+
+    const updated = await h.service.install(app, {})
+
+    expect(updated.targetPath).toBe('/opt/my-app')
+    expect(updated.selectedBinaries).toEqual(['bin/app', 'bin/helper'])
+    expect(h.installer.installPackage).toHaveBeenCalledWith(
+      '/tmp/app.tar.gz',
+      InstallType.appFolder,
+      expect.objectContaining({ selectedBinaries: ['bin/app', 'bin/helper'] })
+    )
+  })
+
+  it('ignores a stale appFolder-shaped targetPath for a non-appFolder install', async () => {
+    // A row whose /opt tree was deleted out of band can keep targetPath while
+    // its install type is gone; that stale folder must never become the target
+    // of a file install aimed at a directory path.
+    const app = trackedApp({
+      installType: InstallType.binary,
+      installedVersion: 'v1.0.0',
+      targetPath: '/opt/old-folder'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'app.deb',
+      downloadUrl: 'https://example.com/app.deb',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.deb)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.deb')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/usr/bin/app',
+      packageName: 'app'
+    })
+
+    await h.service.install(app, {})
+
+    expect(h.installer.installPackage).toHaveBeenCalledWith(
+      '/tmp/app.deb',
+      InstallType.deb,
+      expect.objectContaining({ targetPath: null })
+    )
+  })
+
+  it('does not treat a stored folder name outside the package grammar as an appFolder', async () => {
+    const app = trackedApp({
+      installType: InstallType.appFolder,
+      installedVersion: 'v1.0.0',
+      targetPath: '/opt/bad folder',
+      launchCommand: '/opt/bad_folder/bin/app'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'app.tar.gz',
+      downloadUrl: 'https://example.com/app.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/opt/app/bin/app',
+      packageName: null
+    })
+
+    // `/opt/bad folder` fails the package-name grammar (a space), so it is not
+    // a usable folder; the launch command's segment is.
+    await h.service.install(app, {})
+
+    const forwarded = vi.mocked(h.installer.installPackage).mock.calls[0]?.[2]
+    expect(forwarded?.folderName).toBe('bad_folder')
+  })
+
+  it('forwards no folder name at all when no stored candidate passes the grammar', async () => {
+    const app = trackedApp({
+      installType: InstallType.appFolder,
+      installedVersion: 'v1.0.0',
+      targetPath: '/opt/bad folder'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'app.tar.gz',
+      downloadUrl: 'https://example.com/app.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.tar.gz')
+
+    // Without a usable stored folder the forward carries no appFolder options,
+    // so no /usr/bin link can be aimed at a folder the helper would refuse.
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: null,
+      packageName: null
+    })
+    await h.service.install(app, {})
+
+    const forwarded = vi.mocked(h.installer.installPackage).mock.calls[0]?.[2]
+    expect(forwarded ?? {}).not.toHaveProperty('folderName')
+  })
+
   it('persists the release publish date on install', async () => {
     const h = makeService({ apps: [trackedApp()] })
     vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
@@ -451,14 +717,29 @@ describe('AppService.install targetPath precedence', () => {
     })
   })
 
-  it('uses the stored app target when no option is given', async () => {
+  it('uses the stored binary target when no option is given', async () => {
+    const target = '/usr/local/bin/app'
+    const h = makeService({ apps: [trackedApp({ targetPath: target })] })
+    primeInstall(h)
+
+    await h.service.install(trackedApp({ targetPath: target }), {})
+
+    expect(h.installer.installPackage).toHaveBeenCalledWith('/tmp/app.deb', InstallType.deb, {
+      targetPath: target,
+      binaryName: null
+    })
+  })
+
+  it('does not reuse a stored /opt/<name> folder root as a file target', async () => {
+    // A stale appFolder record must never aim a non-appFolder install at a
+    // folder name; that is a directory, not a file.
     const h = makeService({ apps: [trackedApp({ targetPath: '/opt/stored' })] })
     primeInstall(h)
 
     await h.service.install(trackedApp({ targetPath: '/opt/stored' }), {})
 
     expect(h.installer.installPackage).toHaveBeenCalledWith('/tmp/app.deb', InstallType.deb, {
-      targetPath: '/opt/stored',
+      targetPath: null,
       binaryName: null
     })
   })
@@ -476,13 +757,14 @@ describe('AppService.install targetPath precedence', () => {
   })
 
   it('treats an empty-string option as absent and falls back to the stored target', async () => {
-    const h = makeService({ apps: [trackedApp({ targetPath: '/opt/stored' })] })
+    const target = '/usr/local/bin/app'
+    const h = makeService({ apps: [trackedApp({ targetPath: target })] })
     primeInstall(h)
 
-    await h.service.install(trackedApp({ targetPath: '/opt/stored' }), { targetPath: '' })
+    await h.service.install(trackedApp({ targetPath: target }), { targetPath: '' })
 
     expect(h.installer.installPackage).toHaveBeenCalledWith('/tmp/app.deb', InstallType.deb, {
-      targetPath: '/opt/stored',
+      targetPath: target,
       binaryName: null
     })
   })
@@ -500,25 +782,27 @@ describe('AppService.install targetPath precedence', () => {
   })
 
   it('persists the explicit option as the app targetPath', async () => {
-    const h = makeService({ apps: [trackedApp({ targetPath: '/opt/stored' })] })
+    const stored = '/usr/local/bin/app'
+    const h = makeService({ apps: [trackedApp({ targetPath: stored })] })
     primeInstall(h)
 
-    const updated = await h.service.install(trackedApp({ targetPath: '/opt/stored' }), {
-      targetPath: '/opt/option'
+    const updated = await h.service.install(trackedApp({ targetPath: stored }), {
+      targetPath: '/usr/local/bin/other'
     })
 
-    expect(updated.targetPath).toBe('/opt/option')
-    expect(h.getApps()[0]?.targetPath).toBe('/opt/option')
+    expect(updated.targetPath).toBe('/usr/local/bin/other')
+    expect(h.getApps()[0]?.targetPath).toBe('/usr/local/bin/other')
   })
 
   it('keeps the stored targetPath when no option is given', async () => {
-    const h = makeService({ apps: [trackedApp({ targetPath: '/opt/stored' })] })
+    const target = '/usr/local/bin/app'
+    const h = makeService({ apps: [trackedApp({ targetPath: target })] })
     primeInstall(h)
 
-    const updated = await h.service.install(trackedApp({ targetPath: '/opt/stored' }), {})
+    const updated = await h.service.install(trackedApp({ targetPath: target }), {})
 
-    expect(updated.targetPath).toBe('/opt/stored')
-    expect(h.getApps()[0]?.targetPath).toBe('/opt/stored')
+    expect(updated.targetPath).toBe(target)
+    expect(h.getApps()[0]?.targetPath).toBe(target)
   })
 
   it('persists null when neither option nor stored target is set', async () => {
@@ -1168,6 +1452,9 @@ describe('AppService.reconcileInstallState', () => {
     expect(staleStored?.installType).toBeNull()
     expect(staleStored?.launchCommand).toBeNull()
     expect(staleStored?.packageName).toBeNull()
+    expect(staleStored?.targetPath).toBeNull()
+    expect(staleStored?.selectedBinaries).toEqual([])
+    expect(staleStored?.linkPaths).toEqual([])
     expect(staleStored?.lastChecked).toBeInstanceOf(Date)
 
     const goodStored = stored.find((app) => app.id === 2)
@@ -1194,6 +1481,54 @@ describe('AppService.reconcileInstallState', () => {
     expect(h.github.getGithubReleaseAssets).not.toHaveBeenCalled()
     expect(h.github.searchRepositories).not.toHaveBeenCalled()
     expect(h.getApps()[0]?.installedVersion).toBeNull()
+  })
+
+  it('clears the appFolder target, selection and links so a later binary install is not aimed at /opt', async () => {
+    // A row whose /opt tree was removed out of band: the reconcile pass must
+    // converge it to a genuinely clear row, otherwise the stale /opt path
+    // becomes the target of the next (binary) install.
+    const stale = trackedApp({
+      id: 1,
+      displayName: 'Gone',
+      installedVersion: '1.0.0',
+      installType: InstallType.appFolder,
+      targetPath: '/opt/gone',
+      launchCommand: '/opt/gone/bin/gone',
+      selectedBinaries: ['bin/gone', 'bin/helper'],
+      linkPaths: ['/usr/bin/gone', '/usr/bin/helper']
+    })
+    const h = makeService({ apps: [stale] })
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+
+    await h.service.reconcileInstallState()
+
+    const cleared = h.getApps()[0]
+    expect(cleared?.installType).toBeNull()
+    expect(cleared?.targetPath).toBeNull()
+    expect(cleared?.selectedBinaries).toEqual([])
+    expect(cleared?.linkPaths).toEqual([])
+
+    // Install right after the clear: the installer receives no appFolder state.
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'gone.deb',
+      downloadUrl: 'https://example.com/gone.deb',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.deb)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/gone.deb')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/usr/bin/gone',
+      packageName: 'gone'
+    })
+
+    await h.service.install(cleared!, {})
+
+    const forwarded = vi.mocked(h.installer.installPackage).mock.calls.at(-1)?.[2]
+    expect(forwarded).not.toHaveProperty('folderName')
+    expect(forwarded).not.toHaveProperty('selectedBinaries')
+    expect(forwarded?.targetPath).toBeNull()
   })
 })
 
@@ -1573,5 +1908,83 @@ describe('AppService.add / update / remove', () => {
 
     expect(h.getApps().map((app) => app.id)).toEqual([1])
     expect(h.getApps()[0]?.displayName).toBe('Renamed')
+  })
+
+  it('rejects an install type change while the app is installed', async () => {
+    const stored = trackedApp({
+      id: 1,
+      installedVersion: 'v1.0.0',
+      installType: InstallType.deb,
+      launchCommand: '/usr/bin/app'
+    })
+    const h = makeService({ apps: [stored] })
+
+    await expect(
+      h.service.update(trackedApp({ id: 1, installedVersion: 'v1.0.0', installType: InstallType.binary }))
+    ).rejects.toThrow(/install type/i)
+
+    // The rejected edit wrote nothing: the stored type survives.
+    expect(h.getApps()[0]?.installType).toBe(InstallType.deb)
+    expect(h.writeApps).not.toHaveBeenCalled()
+  })
+
+  it('allows an install type change while the app is not installed', async () => {
+    const stored = trackedApp({ id: 1, installedVersion: null, installType: InstallType.deb })
+    const h = makeService({ apps: [stored] })
+
+    await h.service.update(trackedApp({ id: 1, installedVersion: null, installType: InstallType.binary }))
+
+    expect(h.getApps()[0]?.installType).toBe(InstallType.binary)
+  })
+
+  it('clears the appFolder target, selection and links when the type leaves appFolder on a non-installed app', async () => {
+    const stored = trackedApp({
+      id: 1,
+      installedVersion: null,
+      installType: InstallType.appFolder,
+      targetPath: '/opt/my-app',
+      launchCommand: '/opt/my-app/bin/app',
+      selectedBinaries: ['bin/app', 'bin/helper'],
+      linkPaths: ['/usr/bin/app', '/usr/bin/helper']
+    })
+    const h = makeService({ apps: [stored] })
+
+    await h.service.update(
+      stored.copyWith({
+        installType: InstallType.binary,
+        targetPath: '/opt/my-app',
+        selectedBinaries: ['bin/app'],
+        linkPaths: ['/usr/bin/app']
+      })
+    )
+
+    const persisted = h.getApps()[0]
+    expect(persisted?.installType).toBe(InstallType.binary)
+    expect(persisted?.targetPath).toBeNull()
+    expect(persisted?.selectedBinaries).toEqual([])
+    expect(persisted?.linkPaths).toEqual([])
+  })
+
+  it('keeps a non-/opt target when the type leaves appFolder', async () => {
+    const stored = trackedApp({
+      id: 1,
+      installedVersion: null,
+      installType: InstallType.appFolder,
+      targetPath: '/opt/my-app',
+      selectedBinaries: ['bin/app'],
+      linkPaths: ['/usr/bin/app']
+    })
+    const h = makeService({ apps: [stored] })
+
+    await h.service.update(
+      stored.copyWith({ installType: InstallType.binary, targetPath: '/usr/local/bin/app' })
+    )
+
+    const persisted = h.getApps()[0]
+    expect(persisted?.installType).toBe(InstallType.binary)
+    // A user-chosen file target is not appFolder state and survives.
+    expect(persisted?.targetPath).toBe('/usr/local/bin/app')
+    expect(persisted?.selectedBinaries).toEqual([])
+    expect(persisted?.linkPaths).toEqual([])
   })
 })

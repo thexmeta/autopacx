@@ -7,6 +7,7 @@ import type { AddAppInput, InstallOptions } from '@core/api'
 import { InstallType } from '@core/models/install-type'
 import { TrackedApp } from '@core/models/tracked-app'
 import type { ExternalCheckerLike, InstallerLike } from './ports'
+import { PACKAGE_NAME_PATTERN } from './privileged-helper'
 import { projectReferenceFor, type ReleaseSourceRegistry } from './release-source'
 import type { TrackedRepository } from './tracked-repository'
 
@@ -30,6 +31,88 @@ export interface AppServiceDeps {
  * paths that fanned those processes out (see the OOM diagnosis).
  */
 export const RECONCILE_CONCURRENCY = 4
+
+/**
+ * The app-folder install options for one `install` call, or `{}` for every
+ * other install type.
+ *
+ * An explicit `folderName` wins (an empty string counts as absent). An update
+ * re-runs install with no options, so the folder is recovered from the stored
+ * install: `targetPath` when it is the `/opt` folder itself, else the first
+ * segment of the stored launch command (`/opt/<name>/<relpath>`). The binary
+ * selection is the caller's, else the record's stored `selectedBinaries`; the
+ * latter is flagged record-sourced so the installer can fall back instead of
+ * failing an update onto a release that renamed its binaries.
+ */
+function appFolderInstallOptions(
+  options: InstallOptions,
+  app: TrackedApp
+): {
+  folderName: string
+  selectedBinaries: string[]
+  selectionFromRecord: boolean
+} | null {
+  // A non-appFolder install (e.g. a deb whose stored path still starts with
+  // /opt/) must keep its original two-field installer call — and must not be
+  // handed a folder derived from a stale appFolder record.
+  if (app.installType !== InstallType.appFolder) return null
+  const chosen = options.folderName
+  const stored = storedAppFolder(app)
+  const folderName = chosen != null && chosen.length > 0 ? chosen : (stored?.folderName ?? null)
+  if (folderName === null) return null
+  const explicit =
+    options.selectedBinaries != null && options.selectedBinaries.length > 0
+      ? [...options.selectedBinaries]
+      : null
+  if (explicit != null) return { folderName, selectedBinaries: explicit, selectionFromRecord: false }
+  const storedSelection =
+    app.selectedBinaries.length > 0
+      ? [...app.selectedBinaries]
+      : stored != null
+        ? [stored.primaryBinary]
+        : []
+  return { folderName, selectedBinaries: storedSelection, selectionFromRecord: true }
+}
+
+/**
+ * The `/opt/<name>` folder an appFolder install is anchored to, plus the
+ * primary binary path when it can be read from the stored launch command.
+ */
+function storedAppFolder(app: TrackedApp): { folderName: string; primaryBinary: string } | null {
+  const launcher = app.launchCommand?.trim() ?? ''
+  const launchFolder =
+    launcher.startsWith('/opt/') ? launcher.slice('/opt/'.length).split('/')[0] : null
+  for (const folderName of [storedTargetFolder(app.targetPath), launchFolder]) {
+    const trimmed = folderName?.trim() ?? ''
+    // The same grammar the helper enforces on /opt/<name>, so a malformed
+    // stored name is refused here rather than at the privileged call.
+    if (trimmed.length === 0 || trimmed.includes('..')) continue
+    if (!PACKAGE_NAME_PATTERN.test(trimmed)) continue
+    const stored =
+      app.launchCommand != null && app.launchCommand.startsWith(`/opt/${trimmed}/`)
+        ? app.launchCommand.slice(`/opt/${trimmed}/`.length)
+        : ''
+    return { folderName: trimmed, primaryBinary: stored.length > 0 ? stored : trimmed }
+  }
+  return null
+}
+
+/**
+ * The folder name a `/opt` root path names, or null when the stored value is
+ * not exactly one such path (`/opt/stored`: a binary target like
+ * `/opt/app/bin/tool` is not a folder root and yields null).
+ */
+function storedTargetFolder(targetPath: string | null): string | null {
+  const trimmed = targetPath?.trim() ?? ''
+  if (!trimmed.startsWith('/opt/')) return null
+  const rest = trimmed.slice('/opt/'.length)
+  return rest.length > 0 && !rest.includes('/') ? rest : null
+}
+
+/** Locale-independent string ordering: the installer's selection is sorted this way. */
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
 
 /**
  * Orchestrates tracked-app installs, update checks and CRUD.
@@ -60,12 +143,23 @@ export class AppService {
     // Install-target precedence mirrors assetName: an explicit option wins,
     // then the app's stored target, then null (the installer default). An empty
     // string is treated as absent.
+    //
+    // A stored target that is an appFolder folder root (`/opt/<name>`) is only
+    // reused by an appFolder install: for any other type it is stale state from
+    // a removed folder install, and targeting a file install at a /opt folder
+    // name would aim it at a directory.
+    const storedTargetPath =
+      app.targetPath != null && app.targetPath.length > 0 ? app.targetPath : null
+    const storedAppFolderPath =
+      storedTargetPath != null &&
+      storedTargetFolder(storedTargetPath) != null &&
+      app.installType !== InstallType.appFolder
     const targetPath =
       options.targetPath != null && options.targetPath.length > 0
         ? options.targetPath
-        : app.targetPath != null && app.targetPath.length > 0
-          ? app.targetPath
-          : null
+        : storedAppFolderPath
+          ? null
+          : storedTargetPath
     let packageName: string
     let downloadUrl: string
     let tagName: string
@@ -114,17 +208,47 @@ export class AppService {
     }
 
     const file = await installer.downloadFile(downloadUrl, packageName)
+    // An appFolder install needs /opt/<name> on every run, and an update
+    // re-runs install with no options, so the stored folder and primary binary
+    // stand in for the original choice. Only an app-folder install carries
+    // these, so the binary/deb call keeps its original two-field shape.
+    const appFolderOptions = appFolderInstallOptions(options, app)
     const result = await installer.installPackage(file, type, {
       targetPath,
-      binaryName: options.binaryName ?? null
+      binaryName: options.binaryName ?? null,
+      ...(appFolderOptions ?? {})
     })
+
+    // An appFolder install is anchored by `/opt/<folderName>`, the folder the
+    // helper extracted into — NOT `targetPath`, which is the binary target and
+    // must be null here. The selection the installer actually linked is stored
+    // too, and so is the exact list of links it created: an uninstall passes
+    // those paths verbatim, because a non-primary link's name is derived from
+    // the archive and cannot be re-derived from the record later.
+    const persistedFolder = appFolderOptions?.folderName ?? storedAppFolder(app)?.folderName
+    const persistTargetPath =
+      type === InstallType.appFolder && persistedFolder != null
+        ? `/opt/${persistedFolder}`
+        : type === InstallType.appFolder
+          ? app.targetPath
+          : targetPath
+    const selectedBinaries =
+      type === InstallType.appFolder
+        ? [...(result.selectedBinaries ?? appFolderOptions?.selectedBinaries ?? [])].sort(
+            compareStrings
+          )
+        : []
+    const linkPaths =
+      type === InstallType.appFolder ? [...(result.linkPaths ?? [])] : []
 
     const updated = app.copyWith({
       installedVersion: tagName,
       installType: type,
       launchCommand: result.launchCommand,
       packageName: result.packageName,
-      targetPath,
+      targetPath: persistTargetPath,
+      selectedBinaries,
+      linkPaths,
       latestReleaseDate: publishedAt ?? app.latestReleaseDate,
       lastChecked: new Date()
     })
@@ -340,7 +464,10 @@ export class AppService {
       app.installedVersion === null &&
       app.installType === null &&
       app.launchCommand === null &&
-      app.packageName === null
+      app.packageName === null &&
+      app.targetPath === null &&
+      app.selectedBinaries.length === 0 &&
+      app.linkPaths.length === 0
     ) {
       return null
     }
@@ -349,6 +476,12 @@ export class AppService {
       installType: null,
       launchCommand: null,
       packageName: null,
+      // An appFolder record is the only source of these, so a row with no
+      // install type left must not keep them: a stale `/opt/<name>` would
+      // otherwise become the target of the next binary install.
+      targetPath: null,
+      selectedBinaries: null,
+      linkPaths: null,
       lastChecked: new Date()
     })
   }
@@ -513,6 +646,9 @@ export class AppService {
       installType: null,
       launchCommand: null,
       packageName: null,
+      targetPath: null,
+      selectedBinaries: null,
+      linkPaths: null,
       lastChecked: new Date()
     })
     await repo.updateApp(updated)
@@ -554,7 +690,36 @@ export class AppService {
     return repo.appendApp(newApp)
   }
 
+  /**
+   * Persists an edited tracked app.
+   *
+   * An installed app's install type is immutable: changing it would leave the
+   * recorded type describing an install the system does not have, so the edit is
+   * refused. A non-installed app may change type, and leaving `appFolder`
+   * discards the appFolder-only state it carried — an `/opt/<name>` folder root
+   * would otherwise become the target of the next file install — while a
+   * user-chosen file target survives.
+   */
   async update(app: TrackedApp): Promise<void> {
+    const stored = (await this.deps.repo.listApps()).find((candidate) => candidate.id === app.id)
+    if (stored != null && stored.isInstalled && app.installType !== stored.installType) {
+      throw new Error('Cannot change install type while the app is installed')
+    }
+    const leavesAppFolder =
+      stored != null &&
+      !stored.isInstalled &&
+      stored.installType === InstallType.appFolder &&
+      app.installType !== InstallType.appFolder
+    if (leavesAppFolder) {
+      await this.deps.repo.updateApp(
+        app.copyWith({
+          targetPath: storedTargetFolder(app.targetPath) != null ? null : undefined,
+          selectedBinaries: null,
+          linkPaths: null
+        })
+      )
+      return
+    }
     await this.deps.repo.updateApp(app)
   }
 
@@ -562,3 +727,4 @@ export class AppService {
     await this.deps.repo.deleteApp(id)
   }
 }
+

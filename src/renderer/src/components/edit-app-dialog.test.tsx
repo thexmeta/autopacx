@@ -370,6 +370,68 @@ describe('EditAppDialog', () => {
     expect(updateApp.mock.calls[0]?.[0]).toMatchObject({ target_path: null })
   })
 
+  it('renders the install-type selector', () => {
+    installMockApi({})
+
+    renderWithProviders(<EditAppDialog open app={trackedApp()} onClose={() => {}} />)
+
+    expect(screen.getByLabelText('Install type')).toBeInTheDocument()
+  })
+
+  it('pre-selects the saved install type on open', () => {
+    installMockApi({})
+
+    renderWithProviders(
+      <EditAppDialog open app={trackedApp({ installType: 'deb' })} onClose={() => {}} />
+    )
+
+    expect(screen.getByLabelText('Install type')).toHaveValue('deb')
+  })
+
+  it('persists the chosen install type in the updateApp payload', async () => {
+    const updateApp = vi.fn().mockResolvedValue(undefined)
+    installMockApi({ updateApp, getInstallTargets: vi.fn().mockResolvedValue(TARGETS) })
+
+    renderWithProviders(<EditAppDialog open app={trackedApp()} onClose={() => {}} />)
+
+    fireEvent.change(screen.getByLabelText('Install type'), { target: { value: 'appImage' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(updateApp).toHaveBeenCalledTimes(1))
+    expect(updateApp.mock.calls[0]?.[0]).toMatchObject({ install_type: 'appImage' })
+  })
+
+  it('sends a null install type when Not specified is chosen', async () => {
+    const updateApp = vi.fn().mockResolvedValue(undefined)
+    installMockApi({ updateApp })
+
+    renderWithProviders(
+      <EditAppDialog open app={trackedApp({ installType: 'deb' })} onClose={() => {}} />
+    )
+
+    fireEvent.change(screen.getByLabelText('Install type'), { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(updateApp).toHaveBeenCalledTimes(1))
+    expect(updateApp.mock.calls[0]?.[0]).toMatchObject({ install_type: null })
+  })
+
+  it('disables the install-type selector for an installed app', () => {
+    installMockApi({})
+
+    renderWithProviders(
+      <EditAppDialog
+        open
+        app={trackedApp({ installType: 'deb', installedVersion: '1.0.0' })}
+        onClose={() => {}}
+      />
+    )
+
+    const select = screen.getByLabelText('Install type')
+    expect(select).toBeDisabled()
+    expect(select).toHaveAttribute('title')
+  })
+
   it('asks the bridge for install targets using a non-empty name', async () => {
     const getInstallTargets = vi.fn().mockResolvedValue(TARGETS)
     installMockApi({ getInstallTargets })

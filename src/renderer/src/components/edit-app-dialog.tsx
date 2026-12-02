@@ -8,6 +8,7 @@ import {
   formatRepositoryReference,
   groupAssetsByInstallType,
   installTypeDisplayName,
+  installTypeFromString,
   parseRepositoryReference,
   type ReleaseProvider
 } from '@core/index'
@@ -23,7 +24,7 @@ import {
 import { ArchSelect } from './arch-select'
 import { FilterPreview } from './filter-preview'
 import { useNotifications } from './notifications'
-import { Badge, Button, Checkbox, Dialog, Spinner, TextField } from './ui'
+import { Badge, Button, Checkbox, Dialog, SelectField, Spinner, TextField } from './ui'
 
 /** Shown when the Repository field is neither a GitHub nor a SourceForge reference. */
 const REPOSITORY_ERROR = 'Enter owner/name, a GitHub URL or a SourceForge project URL'
@@ -47,8 +48,22 @@ const EditAppFormSchema = z.object({
   launchCommand: z.string(),
   packageName: z.string(),
   assetName: z.string().nullable(),
-  targetPath: z.string().nullable()
+  targetPath: z.string().nullable(),
+  installType: z.string()
 })
+
+/**
+ * Install formats a tracked app may expect. Values match the model's
+ * `InstallType`; an empty value means "let the app decide" (the installer
+ * identifies the format from the release asset). Mirrors the add-app dialog.
+ */
+const INSTALL_TYPE_OPTIONS = [
+  { value: '', label: 'Not specified' },
+  { value: 'appImage', label: 'AppImage' },
+  { value: 'binary', label: 'Binary' },
+  { value: 'deb', label: 'DEB' },
+  { value: 'appFolder', label: 'App Folder' }
+] as const
 
 type FieldErrors = Partial<Record<keyof z.infer<typeof EditAppFormSchema>, string>>
 
@@ -339,7 +354,8 @@ export function EditAppDialog({ open, app, onClose }: EditAppDialogProps): JSX.E
     launchCommand: app?.launchCommand ?? '',
     packageName: app?.packageName ?? '',
     assetName: app?.assetName ?? null,
-    targetPath: app?.targetPath ?? null
+    targetPath: app?.targetPath ?? null,
+    installType: app?.installType ?? ''
   }))
   const [errors, setErrors] = useState<FieldErrors>({})
   const formRef = useRef<HTMLFormElement>(null)
@@ -415,7 +431,8 @@ export function EditAppDialog({ open, app, onClose }: EditAppDialogProps): JSX.E
       launchCommand: parsed.data.launchCommand.trim() || null,
       packageName: parsed.data.packageName.trim() || null,
       assetName: parsed.data.assetName,
-      targetPath: parsed.data.targetPath
+      targetPath: parsed.data.targetPath,
+      installType: installTypeFromString(parsed.data.installType)
     })
 
     try {
@@ -520,10 +537,23 @@ export function EditAppDialog({ open, app, onClose }: EditAppDialogProps): JSX.E
             onChange={(assetName) => update('assetName', assetName)}
           />
         ) : null}
-        {needsInstallTarget(app.installType) ? (
+        <SelectField
+          label="Install type"
+          hint="Expected package format; leave unspecified to detect from the release asset"
+          options={INSTALL_TYPE_OPTIONS}
+          value={form.installType}
+          disabled={app.isInstalled}
+          title={
+            app.isInstalled
+              ? 'Install type is locked for installed apps; uninstall first to change it'
+              : undefined
+          }
+          onChange={(event) => update('installType', event.target.value)}
+        />
+        {needsInstallTarget(form.installType || null) ? (
           <InstallTargetPicker
             name={targetName}
-            installType={app.installType}
+            installType={form.installType || null}
             value={form.targetPath}
             onChange={(targetPath) => update('targetPath', targetPath)}
           />
