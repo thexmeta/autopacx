@@ -546,7 +546,7 @@ describe('GitHubService.searchRepositories', () => {
       body: JSON.stringify({ message: 'API rate limit exceeded' }),
       url: 'https://api.github.com/search/repositories'
     }))
-    const service = new GitHubService({ httpClient: client })
+    const service = new GitHubService({ httpClient: client, maxRetries: 0 })
 
     const error = await service.searchRepositories('pacstall').catch((err: unknown) => err)
 
@@ -565,7 +565,7 @@ describe('GitHubService.searchRepositories', () => {
       body: '',
       url: 'https://api.github.com/search/repositories'
     }))
-    const service = new GitHubService({ httpClient: client })
+    const service = new GitHubService({ httpClient: client, maxRetries: 0 })
 
     const error = await service.searchRepositories('pacstall').catch((err: unknown) => err)
 
@@ -839,5 +839,627 @@ describe('GitHubService filterAssets dialog default glob-plus-arch combo', () =>
     })
 
     expect(result.map((asset) => asset.name)).toEqual(['tool-amd64.deb'])
+  })
+})
+
+/**
+ * The request-budget layer: conditional GETs (ETag/304), in-flight
+ * coalescing, rate-limit tracking, bounded 403/429 backoff, token-aware search
+ * cadence, and a bounded LRU/TTL response cache.
+ *
+ * Each criterion from `contracts/criteria-018.yaml` gets its own describe
+ * block whose title matches the criteria's `-t` filter (`304`, `coalesc`,
+ * `remaining`, `backoff`, `search`, `cache`). Absence assertions are always
+ * paired with a positive control measured in the same test, so a vacuous
+ * pattern cannot pass silently:
+ *  - conditional: the 200 test proves the transport *is* called, then the 304
+ *    test proves the second call is a conditional one that serves the cache;
+ *  - coalescing: the same transport stub is invoked once for 1 call (control)
+ *    and once for N concurrent calls (dedupe);
+ *  - rate-limit: a remaining!==0 response is allowed through (control) before
+ *    the remaining===0 case is asserted not to issue a second request;
+ *  - backoff: the 200-after-N-429 path proves retries happen, the all-429 path
+ *    proves they are capped;
+ *  - search: each branch (token/no token) asserts the exact interval;
+ *  - cache: the size cap is exercised by inserting beyond it.
+ */
+
+/** Races none: a real microtask flush lets in-flight promises settle a tick. */
+function flush(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+/** A repository-metadata 200 response. */
+function repoResponse(overrides: Record<string, unknown> = {}): HttpResponse {
+  return {
+    status: 200,
+    headers: {},
+    body: JSON.stringify({ full_name: 'o/r', stargazers_count: 5, ...overrides }),
+    url: 'https://api.github.com/repos/o/r'
+  }
+}
+
+describe('GitHubService conditional GET 304 (criteria 1)', () => {
+  it('sends If-None-Match on the second call and serves the cached body on a 304 with a token', async () => {
+    let call = 0
+    const { request, client } = stubHttp(async (): Promise<HttpResponse> => {
+      call += 1
+      if (call === 1) {
+        return {
+          status: 200,
+          headers: { etag: 'W/"abc123"', 'x-ratelimit-remaining': '4999' },
+          body: JSON.stringify({ full_name: 'o/r' }),
+          url: 'https://api.github.com/repos/o/r'
+        }
+      }
+      return {
+        status: 304,
+        headers: { 'x-ratelimit-remaining': '4999' },
+        body: '',
+        url: 'https://api.github.com/repos/o/r'
+      }
+    })
+    const service = new GitHubService({
+      httpClient: client,
+      // TTL 0: the stored entry is immediately stale, so the second call
+      // revalidates with If-None-Match and receives the 304 under test.
+      cacheTtlMs: 0,
+      getSettings: async () => ({ github_token: 'secret-token' })
+    })
+
+    const first = await service.getRepository('o', 'r')
+    const second = await service.getRepository('o', 'r')
+
+    // Positive control: the first call issued a real request, the second too.
+    expect(request).toHaveBeenCalledTimes(2)
+    // The conditional header reached the transport on the second call only.
+    expect(request.mock.calls[1][1]?.headers?.['If-None-Match']).toBe('W/"abc123"')
+    expect(request.mock.calls[0][1]?.headers?.['If-None-Match']).toBeUndefined()
+    // 304 resolves with the cached body.
+    expect(second).toEqual(first)
+    expect(second['full_name']).toBe('o/r')
+  })
+
+  it('sends If-Modified-Since when only Last-Modified is stored', async () => {
+    let call = 0
+    const { request, client } = stubHttp(async (): Promise<HttpResponse> => {
+      call += 1
+      if (call === 1) {
+        return {
+          status: 200,
+          headers: { 'last-modified': 'Wed, 01 Jan 2026 00:00:00 GMT' },
+          body: JSON.stringify({ full_name: 'o/r' }),
+          url: 'https://api.github.com/repos/o/r'
+        }
+      }
+      return { status: 304, headers: {}, body: '', url: 'https://api.github.com/repos/o/r' }
+    })
+    const service = new GitHubService({ httpClient: client, cacheTtlMs: 0 })
+
+    await service.getRepository('o', 'r')
+    await service.getRepository('o', 'r')
+
+    expect(request.mock.calls[1][1]?.headers?.['If-Modified-Since']).toBe(
+      'Wed, 01 Jan 2026 00:00:00 GMT'
+    )
+  })
+
+  it('serves a TTL-fresh cached body without a conditional request', async () => {
+    const { request, client } = stubHttp(async () =>
+      repoResponse()
+    )
+    const service = new GitHubService({ httpClient: client, cacheTtlMs: 60_000 })
+
+    await service.getRepository('o', 'r')
+    await service.getRepository('o', 'r')
+
+    // Fresh entry: only one transport call.
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('accounts an authenticated 304 as extra quota saved but an unauthenticated 304 as spent', async () => {
+    // Both transports return identical 304s; only the token differs. The
+    // tracked budget remaining after the second call reveals whether the 304
+    // consumed a slot: authenticated saves it, unauthenticated spends it.
+    async function remainingAfterSecondCall(token: string | null): Promise<number | null> {
+      let call = 0
+      const { client } = stubHttp(async (): Promise<HttpResponse> => {
+        call += 1
+        if (call === 1) {
+          return {
+            status: 200,
+            headers: { etag: 'W/"x"', 'x-ratelimit-remaining': '10' },
+            body: JSON.stringify({ full_name: 'o/r' }),
+            url: 'https://api.github.com/repos/o/r'
+          }
+        }
+        // A 304 does not carry x-ratelimit-remaining; the service must decide
+        // from the request's Authorization header whether it consumed a slot.
+        return { status: 304, headers: {}, body: '', url: 'https://api.github.com/repos/o/r' }
+      })
+      const service = new GitHubService({
+        httpClient: client,
+        cacheTtlMs: 0,
+        getSettings: async () => (token === null ? {} : { github_token: token })
+      })
+      await service.getRepository('o', 'r')
+      await service.getRepository('o', 'r')
+      return service.getTrackedBudgetRemaining()
+    }
+
+    const unauth = await remainingAfterSecondCall(null)
+    const auth = await remainingAfterSecondCall('secret-token')
+
+    // Authenticated: 200 (-1) then 304 (-0) -> 9. Unauthenticated: both spend -> 8.
+    expect(auth).toBe(9)
+    expect(unauth).toBe(8)
+    // The two branches must differ, proving the rule is actually applied.
+    expect(auth).not.toBe(unauth)
+  })
+})
+
+describe('GitHubService coalescing of concurrent GETs (criteria 2)', () => {
+  it('coalesces two simultaneous getRepository calls into one transport request', async () => {
+    let resolveTransport: (value: HttpResponse) => void = () => {}
+    const { request, client } = stubHttp(
+      () =>
+        new Promise<HttpResponse>((resolve) => {
+          resolveTransport = resolve
+        })
+    )
+    const service = new GitHubService({ httpClient: client })
+
+    // Positive control: fire one call and confirm the transport is the gate.
+    const one = service.getRepository('o', 'r')
+    await flush()
+    expect(request).toHaveBeenCalledTimes(1)
+
+    // A second identical call issued while the first is in flight joins it.
+    const two = service.getRepository('o', 'r')
+    await flush()
+    expect(request).toHaveBeenCalledTimes(1)
+
+    resolveTransport(repoResponse())
+    const [a, b] = await Promise.all([one, two])
+
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(a).toEqual(b)
+    expect(a['full_name']).toBe('o/r')
+  })
+
+  it('does not coalesce distinct URLs', async () => {
+    const { request, client } = stubHttp(async () => repoResponse())
+    const service = new GitHubService({ httpClient: client })
+
+    await Promise.all([service.getRepository('a', 'b'), service.getRepository('c', 'd')])
+
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('GitHubService rate-limit remaining tracking (criteria 3)', () => {
+  it('tracks x-ratelimit-remaining non-zero and allows the next request (positive control)', async () => {
+    const { request, client } = stubHttp(async () => ({
+      status: 200,
+      headers: { 'x-ratelimit-remaining': '10', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 3600) },
+      body: JSON.stringify([releaseJson()]),
+      url: 'https://api.github.com/repos/o/r/releases?per_page=100'
+    }))
+    const service = new GitHubService({ httpClient: client })
+
+    await service.getReleases('o', 'r')
+    await service.getReleases('o', 'r', { perPage: 50 })
+
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not issue a second getReleases request once remaining===0 and reset exceeds the wait cap', async () => {
+    const resetEpoch = Math.floor(Date.now() / 1000) + 3600
+    const { request, client } = stubHttp(async () => ({
+      status: 200,
+      headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(resetEpoch) },
+      body: JSON.stringify([releaseJson()]),
+      url: 'https://api.github.com/repos/o/r/releases?per_page=100'
+    }))
+    const service = new GitHubService({ httpClient: client })
+
+    await service.getReleases('o', 'r')
+
+    const error = await service.getReleases('o', 'r', { perPage: 50 }).catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    expect((error as GitHubRateLimitError).reset).toBe(resetEpoch)
+    // Never hammer: exactly the first request, none while exhausted.
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not issue a second getRepository request once remaining===0 and reset exceeds the wait cap', async () => {
+    const resetEpoch = Math.floor(Date.now() / 1000) + 3600
+    const { request, client } = stubHttp(async () => ({
+      status: 200,
+      headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(resetEpoch) },
+      body: JSON.stringify({ full_name: 'o/r' }),
+      url: 'https://api.github.com/repos/o/r'
+    }))
+    const service = new GitHubService({ httpClient: client, cacheTtlMs: 0 })
+
+    await service.getRepository('o', 'r')
+
+    const error = await service.getRepository('o', 'r').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('waits until reset within the cap and then issues the request', async () => {
+    vi.useFakeTimers()
+    try {
+      const now = Date.now()
+      const resetEpoch = Math.floor(now / 1000) + 2 // 2s away, within a 5s cap
+      let call = 0
+      const { request, client } = stubHttp(async () => {
+        call += 1
+        return {
+          status: 200,
+          headers: {
+            'x-ratelimit-remaining': call === 1 ? '0' : '1',
+            'x-ratelimit-reset': String(resetEpoch)
+          },
+          body: JSON.stringify([releaseJson()]),
+          url: 'https://api.github.com/repos/o/r/releases?per_page=100'
+        }
+      })
+      const service = new GitHubService({
+        httpClient: client,
+        rateLimitWaitCapMs: 5000
+      })
+
+      await service.getReleases('o', 'r')
+      const pending = service.getReleases('o', 'r', { perPage: 50 })
+      // The second request is gated on the reset wait (reset-now+1s = 3s);
+      // advance fake time past the cap-respecting wait.
+      await vi.advanceTimersByTimeAsync(3100)
+      await pending
+
+      expect(request).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('tracks remaining for searchRepositories and refuses while exhausted', async () => {
+    const resetEpoch = Math.floor(Date.now() / 1000) + 3600
+    const { request, client } = stubHttp(async () => ({
+      status: 200,
+      // The response must name its bucket: /search responses report the
+      // SEARCH bucket (resource: search), and only that counter is gated.
+      headers: {
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': String(resetEpoch),
+        'x-ratelimit-resource': 'search'
+      },
+      body: JSON.stringify({ total_count: 0, items: [] }),
+      url: 'https://api.github.com/search/repositories'
+    }))
+    const service = new GitHubService({ httpClient: client, searchMinIntervalMs: 0 })
+
+    await service.searchRepositories('pacstall')
+
+    const error = await service.searchRepositories('other').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('GitHubService bounded backoff on 403/429 (criteria 4)', () => {
+  it('retries a 429 honouring Retry-After and succeeds under the cap', async () => {
+    vi.useFakeTimers()
+    try {
+      let call = 0
+      const { request, client } = stubHttp(async (): Promise<HttpResponse> => {
+        call += 1
+        if (call <= 3) {
+          return {
+            status: 429,
+            headers: { 'retry-after': '1' },
+            body: '',
+            url: 'https://api.github.com/search/repositories'
+          }
+        }
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ total_count: 0, items: [] }),
+          url: 'https://api.github.com/search/repositories'
+        }
+      })
+      const service = new GitHubService({ httpClient: client, maxRetries: 5 })
+
+      const pending = service.searchRepositories('pacstall')
+      // Advance past the accumulated backoff waits (1s, 2s, 4s).
+      await vi.advanceTimersByTimeAsync(1000)
+      await vi.advanceTimersByTimeAsync(2000)
+      await vi.advanceTimersByTimeAsync(4000)
+      const result = await pending
+
+      expect(request).toHaveBeenCalledTimes(4)
+      expect(result.total_count).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('caps retries: six consecutive 429s throw GitHubRateLimitError after at most maxRetries attempts', async () => {
+    vi.useFakeTimers()
+    try {
+      const { request, client } = stubHttp(async () => ({
+        status: 429,
+        headers: { 'retry-after': '1' },
+        body: '',
+        url: 'https://api.github.com/search/repositories'
+      }))
+      const service = new GitHubService({ httpClient: client, maxRetries: 5 })
+
+      const pending = service.searchRepositories('pacstall')
+      // Do not attach a handler before advancing; suppress the transient
+      // unhandled-rejection warning by capturing immediately.
+      const captured = pending.catch((err: unknown) => err)
+      await vi.advanceTimersByTimeAsync(60_000)
+      const error = await captured
+
+      expect(error).toBeInstanceOf(GitHubRateLimitError)
+      // 1 initial attempt + 5 retries = 6, never an unbounded loop.
+      expect(request).toHaveBeenCalledTimes(6)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('GitHubService search cadence (criteria 5)', () => {
+  it('delays the second search by at least 6000 ms when unauthenticated', async () => {
+    vi.useFakeTimers()
+    try {
+      const { request, client } = stubHttp(async () => ({
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ total_count: 0, items: [] }),
+        url: 'https://api.github.com/search/repositories'
+      }))
+      const service = new GitHubService({ httpClient: client, getSettings: async () => ({}) })
+
+      await service.searchRepositories('first')
+      const second = service.searchRepositories('second', { page: 2 })
+
+      // 5.9s is not enough; the call is still gated.
+      await vi.advanceTimersByTimeAsync(5999)
+      expect(request).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(1)
+      await second
+
+      expect(request).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('delays the second search by at least 2000 ms when authenticated', async () => {
+    vi.useFakeTimers()
+    try {
+      const { request, client } = stubHttp(async () => ({
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ total_count: 0, items: [] }),
+        url: 'https://api.github.com/search/repositories'
+      }))
+      const service = new GitHubService({
+        httpClient: client,
+        getSettings: async () => ({ github_token: 'secret-token' })
+      })
+
+      await service.searchRepositories('first')
+      const second = service.searchRepositories('second', { page: 2 })
+
+      await vi.advanceTimersByTimeAsync(1999)
+      expect(request).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(1)
+      await second
+
+      expect(request).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not gate non-search requests by the search interval', async () => {
+    const { request, client } = stubHttp(async () => repoResponse())
+    const service = new GitHubService({ httpClient: client })
+
+    await service.getRepository('o', 'r')
+    await service.getRepository('o', 'r2')
+
+    // Two calls back-to-back, no 6s gate.
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+})
+
+/**
+ * Per-resource budget accounting (`x-ratelimit-resource`). /search responses
+ * report the strict SEARCH bucket (10/min anon) while /repos responses report
+ * CORE (60/h anon); folding both into one counter gates the wrong numbers.
+ *
+ * Mutation falsification each assertion is paired with:
+ *  - separation test: re-adding `budget[state]` with no resource key (the old
+ *    shared counter) makes the cross-check assertion red;
+ *  - awaitBudget selection: dropping the resource argument (always 'core')
+ *    makes the exhausted-search case issue a second request;
+ *  - message test: the fixed 'search' wording makes the resource/path assertion
+ *    red.
+ */
+describe('GitHubService per-resource rate-limit budgets (criteria 7)', () => {
+  /** Epoch seconds one hour out: beyond every test's wait cap. */
+  function farReset(): number {
+    return Math.floor(Date.now() / 1000) + 3600
+  }
+
+  function searchOk(remaining: number, resource: string | null = 'search'): HttpResponse {
+    const headers: Record<string, string> = {
+      'x-ratelimit-limit': '10',
+      'x-ratelimit-remaining': String(remaining),
+      'x-ratelimit-reset': String(farReset())
+    }
+    if (resource !== null) headers['x-ratelimit-resource'] = resource
+    return {
+      status: 200,
+      headers,
+      body: JSON.stringify({ total_count: 0, items: [] }),
+      url: 'https://api.github.com/search/repositories'
+    }
+  }
+
+  function coreOk(remaining: number, resource: string | null = 'core'): HttpResponse {
+    const headers: Record<string, string> = {
+      'x-ratelimit-limit': '60',
+      'x-ratelimit-remaining': String(remaining),
+      'x-ratelimit-reset': String(farReset())
+    }
+    if (resource !== null) headers['x-ratelimit-resource'] = resource
+    return { status: 200, headers, body: JSON.stringify([releaseJson()]), url: 'https://api.github.com/repos/o/r/releases?per_page=100' }
+  }
+
+  /** A repository-metadata 200 charged to the CORE bucket. */
+  function repoOk(remaining: number, resource: string | null = 'core'): HttpResponse {
+    const headers: Record<string, string> = {
+      'x-ratelimit-limit': '60',
+      'x-ratelimit-remaining': String(remaining),
+      'x-ratelimit-reset': String(farReset())
+    }
+    if (resource !== null) headers['x-ratelimit-resource'] = resource
+    return {
+      status: 200,
+      headers,
+      body: JSON.stringify({ full_name: 'o/r', stargazers_count: 5 }),
+      url: 'https://api.github.com/repos/o/r'
+    }
+  }
+
+  it('keeps each budget on its own resource: a search response cannot exhaust the core budget and a core response cannot exhaust the search budget', async () => {
+    // Core always reports 5 core slots left; the first search reports one
+    // search slot left and later searches report 0. Under a shared counter the
+    // core request would exhaust the search gate (5 → 4 → … → 0) long before
+    // the stub's own search count does.
+    let searches = 0
+    const { request, client } = stubHttp(async (url: string): Promise<HttpResponse> => {
+      if (url.includes('/search/')) {
+        searches += 1
+        return searchOk(searches === 1 ? 1 : 0)
+      }
+      if (url.includes('/releases')) return coreOk(5)
+      return repoOk(5)
+    })
+    const service = new GitHubService({ httpClient: client, searchMinIntervalMs: 0 })
+
+    // Direction 1: core responses must leave the search bucket alone, so the
+    // first search sees its own 1 slot and runs.
+    await service.getReleases('o', 'r')
+    await service.getReleases('o', 'r', { perPage: 50 })
+    await service.getReleases('o', 'r', { perPage: 25 })
+    expect(await service.searchRepositories('q1')).toBeDefined()
+    expect(request).toHaveBeenCalledTimes(4)
+
+    // Direction 2: the search response's remaining (now 0, resource search)
+    // must leave the core bucket at its own remaining, so a core request
+    // still proceeds.
+    const repo = await service.getRepository('o', 'r')
+    expect(repo['full_name']).toBe('o/r')
+    const coreCalls = request.mock.calls.filter(([url]) => !url.includes('/search/'))
+    expect(coreCalls).toHaveLength(4)
+  })
+
+  it('proceeds with a core request while only the search budget is exhausted', async () => {
+    const { request, client } = stubHttp(async (url: string): Promise<HttpResponse> => {
+      if (url.includes('/search/')) return searchOk(0)
+      return repoOk(59)
+    })
+    const service = new GitHubService({ httpClient: client, searchMinIntervalMs: 0 })
+
+    await service.searchRepositories('q')
+    const error = await service.searchRepositories('q2').catch((err: unknown) => err)
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+
+    // The exhausted SEARCH bucket must not gate a core request.
+    const repo = await service.getRepository('o', 'r')
+    expect(repo['full_name']).toBe('o/r')
+
+    const coreCalls = request.mock.calls.filter(([url]) => !url.includes('/search/'))
+    expect(coreCalls).toHaveLength(1)
+  })
+
+  it('names the real resource and URL path in a non-search 403 message', async () => {
+    const { client } = stubHttp(async () => ({
+      status: 403,
+      headers: {
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': String(farReset()),
+        'x-ratelimit-resource': 'core'
+      },
+      body: JSON.stringify({ message: 'API rate limit exceeded' }),
+      url: 'https://api.github.com/repos/o/r/releases?per_page=30'
+    }))
+    const service = new GitHubService({ httpClient: client, maxRetries: 0 })
+
+    const error = await service.getReleases('o', 'r', { perPage: 30 }).catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    const message = (error as GitHubRateLimitError).message
+    expect(message).toContain('GitHub core rate limit exceeded')
+    expect(message).toContain('/repos/o/r/releases')
+    expect(message).not.toContain('search rate limit exceeded')
+    // Existing hints survive the message change.
+    expect(message).toContain('status 403')
+    expect(message).toMatch(/reset \d+/)
+  })
+})
+
+describe('GitHubService bounded response cache (criteria 6)', () => {
+  it('evicts entries beyond the configured cap (LRU)', async () => {
+    const { client } = stubHttp(async () => repoResponse())
+    const service = new GitHubService({
+      httpClient: client,
+      cacheTtlMs: 60_000,
+      maxCacheEntries: 5
+    })
+
+    // 20 distinct URLs against a cap of 5: only the 5 most recent survive.
+    for (let i = 0; i < 20; i += 1) {
+      await service.getRepository('o', `r${i}`)
+    }
+
+    expect(service.getCacheSize()).toBeLessThanOrEqual(5)
+    // Positive control: entries are actually stored (not all evicted to 0).
+    expect(service.getCacheSize()).toBe(5)
+  })
+
+  it('expires an entry after its TTL and re-requests', async () => {
+    vi.useFakeTimers()
+    try {
+      const { request, client } = stubHttp(async () => repoResponse())
+      const service = new GitHubService({ httpClient: client, cacheTtlMs: 1000 })
+
+      await service.getRepository('o', 'r')
+      await service.getRepository('o', 'r')
+      expect(request).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(1500)
+      await service.getRepository('o', 'r')
+
+      // TTL expired: a fresh transport call (conditional or not).
+      expect(request).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
