@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { TrackedApp } from './tracked-app'
+import { InstallType } from './install-type'
 import { isNewerVersion, looksLikeVersion, normalizeVersion } from '../version'
 
 describe('TrackedApp', () => {
@@ -223,6 +224,66 @@ describe('targetPath persistence', () => {
   it('fromMap restores targetPath from target_path', () => {
     const map = app('/opt/app/bin').toMap()
     expect(TrackedApp.fromMap(map).targetPath).toBe('/opt/app/bin')
+  })
+
+  it('round-trips selectedBinaries through selected_binaries', () => {
+    const tagged = new TrackedApp({
+      repoOwner: 'owner',
+      repoName: 'repo',
+      displayName: 'App',
+      installType: InstallType.appFolder,
+      targetPath: '/opt/app',
+      selectedBinaries: ['bin/app', 'bin/helper'],
+      createdAt: new Date('2026-01-01T00:00:00.000Z')
+    })
+
+    expect(tagged.toMap()['selected_binaries']).toEqual(['bin/app', 'bin/helper'])
+    expect(TrackedApp.fromMap(tagged.toMap()).selectedBinaries).toEqual(['bin/app', 'bin/helper'])
+  })
+
+  it('fromMap yields an empty selection when selected_binaries is absent', () => {
+    const map = app().toMap()
+    delete map['selected_binaries']
+    expect(TrackedApp.fromMap(map).selectedBinaries).toEqual([])
+  })
+
+  it('round-trips linkPaths through link_paths so an uninstall can remove the exact links', () => {
+    const tagged = new TrackedApp({
+      repoOwner: 'owner',
+      repoName: 'repo',
+      displayName: 'App',
+      installType: InstallType.appFolder,
+      targetPath: '/opt/app',
+      selectedBinaries: ['bin/app', 'bin/helper'],
+      linkPaths: ['/usr/bin/app', '/usr/bin/helper'],
+      createdAt: new Date('2026-01-01T00:00:00.000Z')
+    })
+
+    expect(tagged.toMap()['link_paths']).toEqual(['/usr/bin/app', '/usr/bin/helper'])
+    expect(TrackedApp.fromMap(tagged.toMap()).linkPaths).toEqual([
+      '/usr/bin/app',
+      '/usr/bin/helper'
+    ])
+  })
+
+  it('fromMap yields an empty link list when link_paths is absent (legacy row)', () => {
+    const map = app().toMap()
+    delete map['link_paths']
+    expect(TrackedApp.fromMap(map).linkPaths).toEqual([])
+    expect(app().toMap()['link_paths']).toEqual([])
+  })
+
+  it('copyWith({linkPaths: null}) clears the stored links and omitting it keeps them', () => {
+    const tagged = new TrackedApp({
+      repoOwner: 'owner',
+      repoName: 'repo',
+      displayName: 'App',
+      linkPaths: ['/usr/bin/app'],
+      createdAt: new Date('2026-01-01T00:00:00.000Z')
+    })
+
+    expect(tagged.copyWith({ linkPaths: null }).linkPaths).toEqual([])
+    expect(tagged.copyWith({ displayName: 'Renamed' }).linkPaths).toEqual(['/usr/bin/app'])
   })
 
   it('fromMap yields null when target_path is absent', () => {

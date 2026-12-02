@@ -28,6 +28,8 @@ export const HELPER_VERBS = [
   'dpkg-remove',
   'rpm-remove',
   'atomic-install',
+  'appfolder-install',
+  'appfolder-remove',
   'pacstall-install',
   'pacstall-remove',
   'pacstall-upgrade',
@@ -61,6 +63,35 @@ export const SYSTEM_INSTALL_ROOTS = [
   '/opt'
 ] as const
 
+/** The only root an app folder tree may be installed under. */
+export const APP_FOLDER_ROOT = '/opt'
+
+/** Marker file the helper writes into every tree it installs under /opt. */
+export const APP_FOLDER_MARKER = '.autopacx-appfolder'
+
+/**
+ * An app folder destination is exactly `/opt/<one component>`, using the
+ * package-name grammar. Nothing nested, no trailing slash and no other install
+ * root (`/usr/share`, `/usr/lib`, ...) is accepted, so an install can only ever
+ * create or replace one dedicated tree and never another vendor's `/opt/google`.
+ */
+export const APP_FOLDER_DEST_PATTERN = /^\/opt\/[A-Za-z0-9][A-Za-z0-9+._-]*$/
+
+/** Whether `candidate` is exactly `/opt/<one component>`. */
+export function isAppFolderDestination(candidate: string): boolean {
+  return APP_FOLDER_DEST_PATTERN.test(candidate)
+}
+
+/**
+ * What an `appfolder-install` symlink path currently looks like on disk. The
+ * helper `lstat`s the link; this is the same observation, so both layers apply
+ * one collision rule (never a real file, only a link into this app's tree).
+ */
+export type SymlinkState =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'symlink'; readonly target: string }
+  | { readonly kind: 'other' }
+
 /** The `downloads` subdirectory of the app-data directory. */
 export const DOWNLOAD_DIR_NAME = 'downloads'
 
@@ -72,6 +103,12 @@ export interface HelperPathPolicy {
   readonly downloadRoots: readonly string[]
   /** Directories a privileged destination may live under. */
   readonly installRoots: readonly string[]
+  /**
+   * Optional filesystem probe for the `appfolder-install` symlink paths. The
+   * helper `lstat`s each link path; when this is omitted the collision rule is
+   * not evaluated, which keeps the rest of the validator purely lexical.
+   */
+  readonly probeSymlink?: (linkPath: string) => SymlinkState
 }
 
 /** The directories {@link InstallerService} downloads and stages files into. */
@@ -117,6 +154,112 @@ function isUnderAny(roots: readonly string[], candidate: string): boolean {
 function isAbsoluteWithoutLeadingDash(candidate: string): boolean {
   if (!posix.isAbsolute(candidate)) return false
   return !posix.basename(candidate).startsWith('-')
+}
+
+/** Whether `value` contains a C0 control character or DEL. */
+function hasControlCharacter(value: string): boolean {
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+/**
+ * An archive member path: non-empty, relative, free of control characters and
+ * backslashes, and without a `..` path SEGMENT. It is used both for a binary
+ * path inside the tree and for the containment check over the archive's member
+ * names, so no member can be absolute, inject a desktop-entry line through its
+ * name, or climb out of the extraction directory. A `..` inside a component
+ * (`a..b/README`) is a legitimate member and stays accepted.
+ */
+export function isArchiveRelativePath(candidate: string): boolean {
+  if (candidate === '') return false
+  if (candidate.startsWith('/')) return false
+  if (candidate.includes('\\')) return false
+  if (hasControlCharacter(candidate)) return false
+  return !candidate.split('/').some((segment) => segment === '..')
+}
+
+/** The only group a rebuilt desktop entry may carry. */
+const DESKTOP_ENTRY_GROUP = '[Desktop Entry]'
+
+/**
+ * The allowlist of desktop entry keys the helper keeps when it rebuilds the
+ * entry. `Exec` is regenerated, while `TryExec`, `Actions`, `DBusActivatable`
+ * and every unknown key are dropped, so a crafted entry cannot add a second
+ * launch path that GLib would honour from the menu.
+ */
+export const DESKTOP_ENTRY_KEYS = [
+  'Type',
+  'Name',
+  'GenericName',
+  'Comment',
+  'Icon',
+  'Categories',
+  'Keywords',
+  'MimeType',
+  'StartupNotify',
+  'StartupWMClass',
+  'Terminal',
+  'Path',
+  'NoDisplay'
+] as const
+
+/** Quotes an executable path for a desktop entry `Exec=` line. */
+export function quoteDesktopExecPath(execPath: string): string {
+  return `"${execPath.replace(/[\\"]/g, (char) => `\\${char}`)}"`
+}
+
+/**
+ * The default `Name=` of a rebuilt entry: the basename of the executable it
+ * launches, so a source without a `Name` still yields a usable entry.
+ */
+function defaultDesktopName(execPath: string): string {
+  const name = posix.basename(execPath)
+  return name === '' || name === '.' || name === '/' ? 'Application' : name
+}
+
+/**
+ * Rebuilds a desktop entry from {@link DESKTOP_ENTRY_KEYS} (REQ-032): the
+ * `[Desktop Entry]` header, one quoted `Exec="<execPath>" %U`, then the allowed
+ * keys of the `[Desktop Entry]` group in source order. Every other group, every
+ * `Exec`/`TryExec`/`Actions` line and every comment is discarded.
+ *
+ * `Type`, `Name` and `Terminal` are required for a menu entry to work, so a
+ * source that omits one gets the same defaults the shell helper supplies:
+ * `Type=Application`, `Name=<executable basename>` and `Terminal=false`.
+ */
+export function rebuildDesktopEntry(content: string, execPath: string): string {
+  const kept: string[] = []
+  const seen = new Set<string>()
+  let inDesktopEntry = false
+  for (const rawLine of content.split('\n')) {
+    const line = rawLine.replace(/\r$/, '')
+    if (line.startsWith('[')) {
+      inDesktopEntry = line.trim() === DESKTOP_ENTRY_GROUP
+      continue
+    }
+    if (!inDesktopEntry || line === '' || line.startsWith('#')) continue
+    const separator = line.indexOf('=')
+    if (separator <= 0) continue
+    const key = line.slice(0, separator)
+    if (!(DESKTOP_ENTRY_KEYS as readonly string[]).includes(key)) continue
+    kept.push(line)
+    seen.add(key)
+  }
+  const defaults: string[] = []
+  if (!seen.has('Type')) defaults.push('Type=Application')
+  if (!seen.has('Name')) defaults.push(`Name=${defaultDesktopName(execPath)}`)
+  if (!seen.has('Terminal')) defaults.push('Terminal=false')
+  // Order is fixed so the same source always yields the same file.
+  return [
+    DESKTOP_ENTRY_GROUP,
+    `Exec=${quoteDesktopExecPath(execPath)} %U`,
+    ...kept,
+    ...defaults,
+    ''
+  ].join('\n')
 }
 
 /**
@@ -177,6 +320,69 @@ export function validateHelperInvocation(
       }
       if (!isUnderAny(policy.installRoots, dest)) {
         return 'atomic-install destination is outside the allowed install directories'
+      }
+      return null
+    }
+
+    case 'appfolder-install': {
+      const usage =
+        'appfolder-install expects <archive> <dest-dir> <desktop-src> <desktop-dest> <binary-relpath> <symlink> [...]'
+      if (args.length < 6 || (args.length - 4) % 2 !== 0) return usage
+      const [archiveSrc, destDir, desktopSrc, desktopDest] = args
+      if (!isAbsoluteWithoutLeadingDash(archiveSrc)) {
+        return 'appfolder-install archive path must be an absolute path'
+      }
+      if (!isUnderAny(policy.downloadRoots, archiveSrc)) {
+        return 'appfolder-install archive is outside the downloads directory'
+      }
+      if (!isAppFolderDestination(destDir)) {
+        return 'appfolder-install destination must be exactly /opt/<name>'
+      }
+      if (!posix.isAbsolute(desktopSrc) || !isUnderAny(policy.downloadRoots, desktopSrc)) {
+        return 'appfolder-install desktop source is outside the downloads directory'
+      }
+      if (!posix.isAbsolute(desktopDest) || !isUnderAny(policy.installRoots, desktopDest)) {
+        return 'appfolder-install desktop destination is outside the allowed install directories'
+      }
+      for (let i = 4; i < args.length; i += 2) {
+        const binaryRelPath = args[i]
+        const symlinkPath = args[i + 1]
+        if (!isArchiveRelativePath(binaryRelPath)) {
+          return 'appfolder-install binary path must be relative without .. or backslashes'
+        }
+        if (!posix.isAbsolute(symlinkPath)) {
+          return 'appfolder-install symlink path must be an absolute path'
+        }
+        if (!PACKAGE_NAME_PATTERN.test(posix.basename(symlinkPath))) {
+          return 'appfolder-install symlink basename must be a valid package name'
+        }
+        if (!isUnderAny(policy.installRoots, symlinkPath)) {
+          return 'appfolder-install symlink is outside the allowed install directories'
+        }
+        const linkState = policy.probeSymlink?.(symlinkPath)
+        if (linkState?.kind === 'other') {
+          return 'appfolder-install symlink path exists and is not a symlink'
+        }
+        if (linkState?.kind === 'symlink' && !isUnderRoot(destDir, linkState.target)) {
+          return 'appfolder-install symlink points outside the app tree'
+        }
+      }
+      return null
+    }
+
+    case 'appfolder-remove': {
+      if (args.length < 1) return 'appfolder-remove expects at least one path'
+      const [destDir, ...removals] = args
+      if (!isAppFolderDestination(destDir)) {
+        return 'appfolder-remove destination must be exactly /opt/<name>'
+      }
+      for (const filePath of removals) {
+        if (!posix.isAbsolute(filePath)) {
+          return 'appfolder-remove paths must be absolute paths'
+        }
+        if (!isUnderAny(policy.installRoots, filePath)) {
+          return 'appfolder-remove path is outside the allowed install directories'
+        }
       }
       return null
     }

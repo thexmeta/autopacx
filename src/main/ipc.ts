@@ -164,8 +164,11 @@ export function registerIpcHandlers(window: BrowserWindow, deps: IpcRegistration
 /**
  * Origins the renderer may be served from: the packaged `file://` bundle, plus
  * the Vite dev server origin when running unpackaged.
+ *
+ * Exported for channels registered outside the {@link registerIpcHandlers}
+ * loop (the `inspect-archive` channel), so they enforce the same allowlist.
  */
-function allowedOriginsForRenderer(): string[] {
+export function allowedOriginsForRenderer(): string[] {
   const origins = ['file://']
   const devServerUrl = process.env['ELECTRON_RENDERER_URL']
   if (devServerUrl !== undefined) {

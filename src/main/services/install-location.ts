@@ -4,6 +4,7 @@
 import { promises as fs } from 'node:fs'
 import * as path from 'node:path'
 import type { TrackedApp } from '@core/models/tracked-app'
+import { InstallType } from '@core/models/install-type'
 import { runProcess } from './process-runner'
 
 export interface InstallLocationInit {
@@ -266,8 +267,13 @@ export async function suggestInstallTargets(
   )
 }
 
-/** The app-specific `/opt/<name>/bin` directory, or none when the name is blank. */
+/**
+ * The app-specific `/opt/<name>/bin` directory, or none when the name is blank.
+ * An appFolder app owns `/opt/<name>` itself, so there is no `bin` directory to
+ * suggest (REQ-070).
+ */
 function appSpecificDirs(app: TrackedApp): string[] {
+  if (app.installType === InstallType.appFolder) return []
   const name = [app.packageName, app.repoName, app.displayName]
     .map((value) => value?.trim() ?? '')
     .find((value) => value.length > 0)

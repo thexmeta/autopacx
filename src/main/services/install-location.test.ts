@@ -16,6 +16,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TrackedApp } from '@core/models/tracked-app'
+import { InstallType } from '@core/models/install-type'
 import { InstallLocationResolver, suggestInstallTargets } from './install-location'
 
 /**
@@ -44,12 +45,14 @@ function app(
     packageName?: string | null
     repoName?: string
     displayName?: string
+    installType?: InstallType | null
   } = {}
 ): TrackedApp {
   return new TrackedApp({
     repoOwner: 'owner',
     repoName: init.repoName ?? 'myrepo',
     displayName: init.displayName ?? 'My App',
+    installType: init.installType ?? null,
     launchCommand: init.launchCommand ?? null,
     packageName: init.packageName ?? null,
     createdAt: new Date(2024, 0, 1)
@@ -261,6 +264,15 @@ describe('suggestInstallTargets', () => {
     })
 
     expect(targets.map((target) => target.path)).toContain('/opt/myrepo/bin')
+  }, 15_000)
+
+  it('offers no /opt/<name>/bin suggestion for an appFolder app', async () => {
+    const targets = await suggestInstallTargets(
+      app({ repoName: 'myrepo', installType: InstallType.appFolder }),
+      { pathDirs: [join(tmp, 'bin')], home: join(tmp, 'home') }
+    )
+
+    expect(targets.map((target) => target.path)).not.toContain('/opt/myrepo/bin')
   }, 15_000)
 
   it('marks onPath for a PATH entry and reports its writability', async () => {

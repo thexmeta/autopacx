@@ -277,6 +277,24 @@ export interface InstallOptions {
    * auto-picks the best matching asset (see `getLatestReleaseWithPackageInfo`).
    */
   readonly assetName?: string | null
+  /** `/opt/<folderName>` directory an appFolder install extracts into. */
+  readonly folderName?: string | null
+  /**
+   * Archive-relative paths of the binaries an appFolder install should link,
+   * as returned by {@link AutopacxApi.inspectArchive}. The first one, in sorted
+   * order, becomes the primary launcher.
+   */
+  readonly selectedBinaries?: string[] | null
+}
+
+/**
+ * Result of {@link AutopacxApi.inspectArchive}: the install type the archive
+ * classifies as, plus the executable binaries it contains (archive-relative
+ * paths, sorted).
+ */
+export interface InspectArchiveResultWire {
+  readonly installType: string | null
+  readonly binaries: string[]
 }
 
 /** One candidate directory a raw-binary install could target. */
@@ -434,6 +452,12 @@ export interface AutopacxApi {
   uninstallDebPackage(pkg: TrackedDebPackageWire): Promise<void>
   /** Suggests directories a raw-binary install could target, best first. */
   getInstallTargets(input: GetInstallTargetsInput): Promise<InstallTargetsResultWire>
+  /**
+   * Inspects a downloaded archive: the install type it classifies as and the
+   * executable binaries it contains. Backs the app-folder binary picker, and
+   * runs before any privileged call.
+   */
+  inspectArchive(filePath: string): Promise<InspectArchiveResultWire>
 
   // --- Updates ---------------------------------------------------------------
   checkAppUpdate(app: TrackedAppWire): Promise<TrackedAppWire>

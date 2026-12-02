@@ -2,6 +2,7 @@
 // Copyright (c) 2024 PlebOne
 
 import { z } from 'zod'
+import { isArchiveRelativePath, PACKAGE_NAME_PATTERN } from './services/privileged-helper'
 
 /**
  * Zod contracts for the IPC boundary.
@@ -20,7 +21,16 @@ import { z } from 'zod'
 /** Channels that take no arguments; anything else is rejected. */
 export const NoArgs = z.tuple([])
 
-const InstallTypeSchema = z.enum(['deb', 'rpm', 'appImage', 'flatpak', 'snap', 'binary', 'source'])
+export const InstallTypeSchema = z.enum([
+  'deb',
+  'rpm',
+  'appImage',
+  'flatpak',
+  'snap',
+  'binary',
+  'source',
+  'appFolder'
+])
 
 /** The release providers an app's reference may name. */
 const ReleaseProviderSchema = z.enum(['github', 'sourceforge'])
@@ -65,6 +75,8 @@ export const TrackedAppSchema = z.object({
   tag_prefix: z.string().nullable(),
   asset_name: z.string().nullable(),
   target_path: z.string().nullable(),
+  selected_binaries: z.array(z.string()).default([]),
+  link_paths: z.array(z.string()).default([]),
   architectures: z.array(z.string()),
   include_prerelease: z.boolean()
 })
@@ -109,12 +121,37 @@ export const VersionSchema = z.string()
 
 // --- Request schemas --------------------------------------------------------
 
+/**
+ * `/opt/<folderName>` directory an appFolder install extracts into. Shared with
+ * the helper's own check, so the IPC boundary rejects a name the privileged
+ * side would refuse anyway; `..` is refused explicitly on top of the pattern.
+ */
+const FolderNameSchema = z
+  .string()
+  .regex(PACKAGE_NAME_PATTERN)
+  .refine((value) => !value.includes('..'))
+
 /** Optional raw-binary install destination. */
 export const InstallOptionsSchema = z.object({
   targetPath: z.string().nullable().optional(),
   binaryName: z.string().nullable().optional(),
   /** Exact release-asset name to install; absent means auto-pick. */
-  assetName: z.string().nullable().optional()
+  assetName: z.string().nullable().optional(),
+  /** `/opt/<folderName>` directory an appFolder install extracts into. */
+  folderName: FolderNameSchema.nullable().optional(),
+  /**
+   * Archive-relative binaries an appFolder install should link. Refined here
+   * with the same validator the helper applies, so a traversal, control
+   * character or backslash never reaches the privileged call.
+   */
+  selectedBinaries: z
+    .array(
+      z
+        .string()
+        .refine(isArchiveRelativePath, { message: 'must be an archive-relative path' })
+    )
+    .nullable()
+    .optional()
 })
 
 /** A single tracked-app wire map (install/uninstall/launch/update/check). */
@@ -269,6 +306,12 @@ export const GetInstallTargetsArgsSchema = z.tuple([
   })
 ])
 
+/**
+ * A downloaded archive to inspect for the appFolder install flow: the renderer
+ * needs the archive's contents before it can offer the binary picker.
+ */
+export const InspectArchiveArgsSchema = z.tuple([z.string()])
+
 /** Three lists of wire maps: tracked apps, tracked deb packages, pacstall packages. */
 export const BatchItemsArgsSchema = z.tuple([
   z.array(TrackedAppSchema),
@@ -355,6 +398,16 @@ export const InstallTargetSuggestionSchema = z.object({
 export const GetInstallTargetsResultSchema = z.object({
   candidates: z.array(InstallTargetSuggestionSchema),
   defaultPath: z.string().nullable()
+})
+
+/**
+ * What an inspected archive contains: the install type it classifies as (null
+ * when the type is unknown) and the archive-relative paths of its executable
+ * binaries, which the multi-binary picker offers.
+ */
+export const InspectArchiveResultSchema = z.object({
+  installType: InstallTypeSchema.nullable(),
+  binaries: z.array(z.string())
 })
 
 // --- Pacstall results -------------------------------------------------------

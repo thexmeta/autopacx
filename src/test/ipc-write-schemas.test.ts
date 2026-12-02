@@ -100,6 +100,13 @@ describe('request schemas — single object arguments', () => {
     expect(InstallOptionsSchema.safeParse({ assetName: 5 }).success).toBe(false)
     expect(InstallOptionsSchema.safeParse({ targetPath: 1 }).success).toBe(false)
   })
+
+  it('keeps the app-folder folder name and binary selection', () => {
+    expect(
+      InstallOptionsSchema.parse({ folderName: 'my-app', selectedBinaries: ['bin/app'] })
+    ).toEqual({ folderName: 'my-app', selectedBinaries: ['bin/app'] })
+    expect(InstallOptionsSchema.safeParse({ selectedBinaries: [1] }).success).toBe(false)
+  })
 })
 
 describe('request schemas — id arguments', () => {

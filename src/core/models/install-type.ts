@@ -14,7 +14,8 @@ export const InstallType = {
   flatpak: 'flatpak',
   snap: 'snap',
   binary: 'binary',
-  source: 'source'
+  source: 'source',
+  appFolder: 'appFolder'
 } as const
 
 export type InstallType = (typeof InstallType)[keyof typeof InstallType]
@@ -37,6 +38,8 @@ export function installTypeFromString(value: string | null | undefined): Install
       return InstallType.binary
     case 'source':
       return InstallType.source
+    case 'appfolder':
+      return InstallType.appFolder
     default:
       return null
   }
@@ -59,5 +62,7 @@ export function installTypeDisplayName(type: InstallType): string {
       return 'Binary'
     case InstallType.source:
       return 'Source'
+    case InstallType.appFolder:
+      return 'App Folder'
   }
 }

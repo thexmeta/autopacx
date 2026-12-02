@@ -40,6 +40,7 @@ export type {
   GithubAssetOptionWire,
   GithubReleaseAssetsWire,
   ImportResult,
+  InspectArchiveResultWire,
   InstallOptions,
   InstallTargetSuggestionWire,
   InstallTargetsResultWire,

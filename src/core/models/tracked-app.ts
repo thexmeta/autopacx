@@ -30,6 +30,14 @@ export interface TrackedAppInit {
   tagPrefix?: string | null
   assetName?: string | null
   targetPath?: string | null
+  /** Archive-relative binaries an appFolder install linked; null for other types. */
+  selectedBinaries?: string[] | null
+  /**
+   * Absolute paths of every link an appFolder install created, primary first.
+   * Persisted so an uninstall removes exactly the links that exist: names of
+   * non-primary links depend on the archive and cannot be re-derived later.
+   */
+  linkPaths?: string[] | null
   architectures?: string[] | null
   includePrerelease?: boolean
 }
@@ -67,6 +75,20 @@ export class TrackedApp {
   readonly assetName: string | null
   /** Chosen install directory; null means the installer default. */
   readonly targetPath: string | null
+  /**
+   * Archive-relative executables an `appFolder` install linked, in the sorted
+   * order the installer resolved them. Persisted so an uninstall and a later
+   * update re-use the install's own choice instead of re-deriving it from the
+   * launch command. Empty for every other install type.
+   */
+  readonly selectedBinaries: string[]
+  /**
+   * Absolute paths of the links an `appFolder` install created (the
+   * `/usr/bin/<folderName>` primary first, then one per extra binary). An
+   * uninstall passes them verbatim, so every link is removed. Empty for every
+   * other install type and for rows installed before this was recorded.
+   */
+  readonly linkPaths: string[]
   readonly architectures: string[]
   readonly includePrerelease: boolean
 
@@ -89,6 +111,8 @@ export class TrackedApp {
     this.tagPrefix = init.tagPrefix ?? null
     this.assetName = init.assetName ?? null
     this.targetPath = init.targetPath ?? null
+    this.selectedBinaries = init.selectedBinaries ?? []
+    this.linkPaths = init.linkPaths ?? []
     this.architectures = init.architectures ?? []
     this.includePrerelease = init.includePrerelease ?? false
   }
@@ -138,6 +162,8 @@ export class TrackedApp {
       tag_prefix: this.tagPrefix,
       asset_name: this.assetName,
       target_path: this.targetPath,
+      selected_binaries: this.selectedBinaries,
+      link_paths: this.linkPaths,
       architectures: this.architectures,
       include_prerelease: this.includePrerelease
     }
@@ -168,6 +194,8 @@ export class TrackedApp {
       tagPrefix: optionalString(map['tag_prefix']),
       assetName: optionalString(map['asset_name']),
       targetPath: optionalString(map['target_path']),
+      selectedBinaries: stringArray(map['selected_binaries']) ?? [],
+      linkPaths: stringArray(map['link_paths']) ?? [],
       architectures: stringArray(map['architectures']) ?? [],
       includePrerelease: optionalBoolean(map['include_prerelease']) ?? false
     })
@@ -193,6 +221,8 @@ export class TrackedApp {
       tagPrefix?: string | null | Unset
       assetName?: string | null | Unset
       targetPath?: string | null | Unset
+      selectedBinaries?: string[] | null | Unset
+      linkPaths?: string[] | null | Unset
       architectures?: string[]
       includePrerelease?: boolean
     } = {}
@@ -216,6 +246,8 @@ export class TrackedApp {
       tagPrefix = SENTINEL,
       assetName = SENTINEL,
       targetPath = SENTINEL,
+      selectedBinaries = SENTINEL,
+      linkPaths = SENTINEL,
       architectures,
       includePrerelease
     } = init
@@ -241,6 +273,9 @@ export class TrackedApp {
       tagPrefix: tagPrefix === SENTINEL ? this.tagPrefix : tagPrefix,
       assetName: assetName === SENTINEL ? this.assetName : assetName,
       targetPath: targetPath === SENTINEL ? this.targetPath : targetPath,
+      selectedBinaries:
+        selectedBinaries === SENTINEL ? this.selectedBinaries : (selectedBinaries ?? []),
+      linkPaths: linkPaths === SENTINEL ? this.linkPaths : (linkPaths ?? []),
       architectures: architectures ?? this.architectures,
       includePrerelease: includePrerelease ?? this.includePrerelease
     })

@@ -24,6 +24,7 @@ import type {
   GitHubRepoSearchResultWire,
   GithubReleaseAssetsWire,
   ImportResult,
+  InspectArchiveResultWire,
   InstallOptions,
   InstallTargetsResultWire,
   MaskedSettings,
@@ -45,6 +46,18 @@ import type {
  */
 function invoke<T>(method: IpcMethod, ...args: unknown[]): Promise<T> {
   return ipcRenderer.invoke(`${IPC_CHANNEL_PREFIX}${method}`, ...args) as Promise<T>
+}
+
+/**
+ * `inspect-archive` is registered outside the `IPC_METHODS` allowlist loop (see
+ * `registerInspectArchiveChannel` in `src/main/index.ts`), so it has its own
+ * typed bridge rather than a name in that allowlist.
+ */
+function inspectArchive(filePath: string): Promise<InspectArchiveResultWire> {
+  return ipcRenderer.invoke(
+    `${IPC_CHANNEL_PREFIX}inspect-archive`,
+    filePath
+  ) as Promise<InspectArchiveResultWire>
 }
 
 const api: AutopacxApi = {
@@ -72,6 +85,7 @@ const api: AutopacxApi = {
   uninstallDebPackage: (pkg: TrackedDebPackageWire) => invoke<void>('uninstallDebPackage', pkg),
   getInstallTargets: (input: GetInstallTargetsInput) =>
     invoke<InstallTargetsResultWire>('getInstallTargets', input),
+  inspectArchive,
 
   // --- Updates ---------------------------------------------------------------
   checkAppUpdate: (app: TrackedAppWire) => invoke<TrackedAppWire>('checkAppUpdate', app),

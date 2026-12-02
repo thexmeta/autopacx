@@ -17,7 +17,7 @@ import type {
   SearchRepositoriesOptions
 } from './github-service'
 import type { InstallTargetSuggestion } from './install-location'
-import type { InstallPackageOptions, InstallResult } from './installer-service'
+import type { ArchiveInspectionResult, InstallPackageOptions, InstallResult } from './installer-service'
 import type { PacstallIndexResult } from './pacstall-registry'
 import type { PacstallStatus } from './pacstall-service'
 
@@ -85,6 +85,12 @@ export interface InstallerLike {
     filename: string,
     options?: { readonly app?: TrackedApp | null }
   ): InstallType | null
+  /**
+   * Inspects a downloaded archive's contents to pick the install flow (`binary`
+   * or `appFolder`) and list its executable binaries. Optional so existing
+   * `InstallerLike` stubs need no change; production wiring always supplies it.
+   */
+  inspectArchive?(filePath: string): Promise<ArchiveInspectionResult>
   downloadFile(url: string, filename: string): Promise<string>
   installPackage(
     filePath: string,

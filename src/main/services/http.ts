@@ -15,6 +15,10 @@
  * an `AbortController` — never by this module.
  */
 
+import { createProxyDispatcher, withDispatcher } from './proxy-dispatcher'
+import { extractFetchCause } from './fetch-errors'
+import type { Dispatcher } from 'undici'
+
 export interface HttpRequestInit {
   readonly method?: 'GET' | 'HEAD'
   readonly headers?: Readonly<Record<string, string>>
@@ -39,17 +43,39 @@ export interface HttpClient {
  *
  * A `HEAD` response has no body, so it is not read (and never awaited); this
  * also avoids Node throwing on an empty body stream.
+ *
+ * When a proxy env var is set, one {@link EnvHttpProxyAgent} is built per
+ * client instance and passed per request; otherwise no dispatcher is passed
+ * and behaviour is unchanged. Nothing about the proxy URL is ever logged.
+ *
+ * A thrown fetch error is rethrown with the real underlying reason folded into
+ * the message (undici hides it behind `TypeError('fetch failed')`), so the
+ * caller's user-facing error is diagnosable; the original error is kept as
+ * `cause`.
  */
 export function createNodeHttpClient(): HttpClient {
+  // Intentionally process-lifetime by design: this agent is never closed (HttpClient has no close method).
+  const dispatcher: Dispatcher | null = createProxyDispatcher()
   return {
     async request(url, init = {}) {
       const method = init.method ?? 'GET'
-      const response = await fetch(url, {
-        method,
-        headers: init.headers,
-        redirect: 'follow',
-        signal: init.signal
-      })
+      let response: Response
+      try {
+        response = await fetch(
+          url,
+          withDispatcher(
+            {
+              method,
+              headers: init.headers,
+              redirect: 'follow',
+              signal: init.signal
+            },
+            dispatcher
+          )
+        )
+      } catch (error) {
+        throw fetchFailure(url, error)
+      }
 
       const headers: Record<string, string> = {}
       response.headers.forEach((value, key) => {
@@ -64,4 +90,21 @@ export function createNodeHttpClient(): HttpClient {
       }
     }
   }
+}
+
+/**
+ * Builds the error a failed fetch is rethrown as. An abort/timeout is passed
+ * through untouched (the caller owns the timeout and maps it to its own
+ * message, e.g. `Timed out …`), everything else gets `Failed to fetch <url>:
+ * <cause>` with the extracted code/message — or a sentinel when undici attached
+ * no cause at all.
+ */
+function fetchFailure(url: string, error: unknown): Error {
+  if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+    return error
+  }
+  const { code, message } = extractFetchCause(error)
+  const cause = message === 'fetch failed' ? 'fetch failed (no underlying cause)' : message
+  const detail = code != null ? `${code}: ${cause}` : cause
+  return new Error(`Failed to fetch ${url}: ${detail}`, { cause: error })
 }
