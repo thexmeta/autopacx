@@ -61,11 +61,14 @@ export function defaultInstallType(settings: MaskedSettings | undefined): string
 /**
  * Derives the default asset-filter pattern from the install type.
  *
- * A deb install matches `*.deb`; every other format matches the primary
- * architecture (`*<arch>*`), or `*` when no architecture is known.
+ * A deb install matches `*.deb`; an appFolder install matches every archive
+ * (`*`), since the archive name says nothing about its contents; every other
+ * format matches the primary architecture (`*<arch>*`), or `*` when no
+ * architecture is known.
  */
 export function defaultAssetFilterPattern(installType: string, architecture: string): string {
   if (installType === InstallType.deb) return '*.deb'
+  if (installType === InstallType.appFolder) return '*'
   const arch = architecture.trim()
   return arch.length > 0 ? `*${arch}*` : '*'
 }

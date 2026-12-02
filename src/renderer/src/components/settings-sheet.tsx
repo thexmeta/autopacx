@@ -2,6 +2,7 @@
 // Copyright (c) 2024 PlebOne
 
 import { useState, type JSX } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import type { MaskedSettings } from '@core/index'
 import { useActions } from '@renderer/src/hooks/use-actions'
 import { usePacstallStatus } from '@renderer/src/hooks/use-pacstall'
@@ -20,7 +21,7 @@ import {
 import { useTheme, type Theme } from '@renderer/src/hooks/use-theme'
 import { useNotifications } from './notifications'
 import { ArchSelect } from './arch-select'
-import { Button, Dialog, SegmentedControl, SelectField, Switch, TextField } from './ui'
+import { Button, ConfirmDialog, Dialog, SegmentedControl, SelectField, Switch, TextField } from './ui'
 
 /**
  * Install formats a new app may default to. Values match the model's
@@ -31,7 +32,8 @@ const INSTALL_TYPE_OPTIONS = [
   { value: '', label: 'Not specified' },
   { value: 'appImage', label: 'AppImage' },
   { value: 'binary', label: 'Binary' },
-  { value: 'deb', label: 'DEB' }
+  { value: 'deb', label: 'DEB' },
+  { value: 'appFolder', label: 'App Folder' }
 ] as const
 
 /** Splits a comma-separated list into trimmed, non-empty entries. */
@@ -75,8 +77,10 @@ function SettingsForm({ settings, hasToken }: SettingsFormProps): JSX.Element {
   const { setGithubToken, setSettings, exportData, importData } = useActions()
   const pacstallStatus = usePacstallStatus()
   const { notify } = useNotifications()
+  const queryClient = useQueryClient()
 
   const [token, setToken] = useState('')
+  const [confirmingClear, setConfirmingClear] = useState(false)
   const [releasesPerPage, setReleasesPerPage] = useState(
     typeof settings.github_releases_per_page === 'number'
       ? String(settings.github_releases_per_page)
@@ -132,6 +136,21 @@ function SettingsForm({ settings, hasToken }: SettingsFormProps): JSX.Element {
       // Drop the plaintext from component state as soon as it is persisted.
       setToken('')
       notify({ tone: 'success', message: 'GitHub token saved.' })
+    } catch {
+      // The mutation's onError already raised a persistent notification.
+    }
+  }
+
+  async function handleClearToken(): Promise<void> {
+    setConfirmingClear(false)
+    try {
+      // An empty string takes TokenStore.setToken's blank-token path, which
+      // deletes both the encrypted and legacy plaintext keys.
+      await setGithubToken.mutateAsync('')
+      // The mutation only invalidates ['settings']; the indicator reads
+      // ['hasGithubToken'], so invalidate that key to flip it off.
+      await queryClient.invalidateQueries({ queryKey: ['hasGithubToken'] })
+      notify({ tone: 'success', message: 'GitHub token cleared.' })
     } catch {
       // The mutation's onError already raised a persistent notification.
     }
@@ -284,6 +303,27 @@ function SettingsForm({ settings, hasToken }: SettingsFormProps): JSX.Element {
         >
           {setGithubToken.isPending ? 'Saving…' : 'Save token'}
         </Button>
+        {hasToken ? (
+          <div>
+            <Button
+              variant="danger"
+              size="small"
+              disabled={setGithubToken.isPending}
+              onClick={() => setConfirmingClear(true)}
+            >
+              Clear token
+            </Button>
+            <ConfirmDialog
+              open={confirmingClear}
+              title="Clear GitHub token"
+              message="Remove the stored GitHub token? API requests will fall back to the unauthenticated rate limit."
+              confirmLabel="Clear token"
+              busy={setGithubToken.isPending}
+              onConfirm={() => void handleClearToken()}
+              onCancel={() => setConfirmingClear(false)}
+            />
+          </div>
+        ) : null}
       </section>
 
       <section className="space-y-2">

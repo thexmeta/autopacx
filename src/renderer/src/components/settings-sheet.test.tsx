@@ -3,7 +3,7 @@
 // Copyright (c) 2024 PlebOne
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { SettingsSheet } from './settings-sheet'
 import { installMockApi, renderWithProviders } from '@renderer/src/test-utils'
@@ -100,6 +100,15 @@ describe('SettingsSheet', () => {
         expect.objectContaining({ default_binary_install_dir: '/opt/apps/bin' })
       )
     )
+  })
+
+  it('offers the App Folder default install type', async () => {
+    installMockApi({ getSettings: vi.fn().mockResolvedValue({ hasGithubToken: false }) })
+
+    renderWithProviders(<SettingsSheet open onClose={() => {}} />)
+
+    const select = await screen.findByLabelText('Default install type')
+    expect(within(select).getByRole('option', { name: 'App Folder' })).toBeInTheDocument()
   })
 
   it('pre-fills the four add-app defaults from settings', async () => {
@@ -204,6 +213,55 @@ describe('SettingsSheet', () => {
 
     expect(await screen.findByText('A GitHub token is configured.')).toBeInTheDocument()
     expect(screen.queryByText('ghp_rawsecret')).toBeNull()
+  })
+
+  it('hides the Clear token action when no token is configured', async () => {
+    installMockApi({
+      getSettings: vi.fn().mockResolvedValue({ hasGithubToken: false }),
+      hasGithubToken: vi.fn().mockResolvedValue(false)
+    })
+
+    renderWithProviders(<SettingsSheet open onClose={() => {}} />)
+
+    expect(await screen.findByText(/No GitHub token configured/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Clear token' })).toBeNull()
+  })
+
+  it('clears a stored token via setGithubToken(""), flips the indicator off and never renders the value', async () => {
+    const setGithubToken = vi.fn().mockResolvedValue(undefined)
+    // The indicator starts true, then reports false once the token is cleared,
+    // so invalidation of the hasGithubToken query is observable in the UI.
+    const hasGithubToken = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false)
+    installMockApi({
+      // The masked payload must never carry a value the sheet could render.
+      getSettings: vi.fn().mockResolvedValue({ hasGithubToken: true, legacy_secret: 'ghp_stored' }),
+      hasGithubToken,
+      setGithubToken
+    })
+
+    renderWithProviders(<SettingsSheet open onClose={() => {}} />)
+
+    expect(await screen.findByText('A GitHub token is configured.')).toBeInTheDocument()
+    // The token field stays write-only: it is empty and no stored value leaks.
+    expect(screen.getByLabelText('Personal access token')).toHaveValue('')
+    expect(screen.queryByText('ghp_stored')).toBeNull()
+
+    // Clearing is destructive: the first click only opens the confirm dialog.
+    fireEvent.click(screen.getByRole('button', { name: 'Clear token' }))
+    expect(setGithubToken).not.toHaveBeenCalled()
+    const dialog = await screen.findByRole('dialog', { name: 'Clear GitHub token' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Clear token' }))
+
+    await waitFor(() => expect(setGithubToken).toHaveBeenCalledWith(''))
+
+    // The indicator flips off once the previously-stored token is gone.
+    expect(
+      await screen.findByText(/No GitHub token configured/)
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Clear token' })).toBeNull()
+    // Still write-only after the clear, and the stored value was never shown.
+    expect(screen.getByLabelText('Personal access token')).toHaveValue('')
+    expect(screen.queryByText('ghp_stored')).toBeNull()
   })
 
   it('exposes the theme choice as a radio group with aria-checked', async () => {

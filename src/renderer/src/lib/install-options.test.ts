@@ -7,9 +7,12 @@ import { TrackedApp, type TrackedAppInit } from '@core/models/tracked-app'
 import {
   candidateMatchesDir,
   executableName,
+  folderNameFromRepo,
   installTargetBasename,
   installedPath,
+  isValidFolderName,
   joinInstallTarget,
+  needsInstallOptions,
   needsInstallTarget
 } from './install-options'
 
@@ -44,6 +47,62 @@ describe('needsInstallTarget', () => {
     expect(needsInstallTarget('appImage')).toBe(false)
     expect(needsInstallTarget(null)).toBe(false)
   })
+
+  it('is false for an appFolder install (the destination is /opt/<name>)', () => {
+    expect(needsInstallTarget(InstallType.appFolder)).toBe(false)
+  })
+})
+
+describe('needsInstallOptions', () => {
+  it('asks for install options for a binary or appFolder install', () => {
+    expect(needsInstallOptions(InstallType.binary)).toBe(true)
+    expect(needsInstallOptions(InstallType.appFolder)).toBe(true)
+  })
+
+  it('installs package-managed and AppImage types without asking', () => {
+    expect(needsInstallOptions(InstallType.deb)).toBe(false)
+    expect(needsInstallOptions(InstallType.appImage)).toBe(false)
+    expect(needsInstallOptions(null)).toBe(false)
+  })
+})
+
+describe('isValidFolderName', () => {
+  it('accepts names the /opt directory pattern allows', () => {
+    expect(isValidFolderName('my-app')).toBe(true)
+    expect(isValidFolderName('App_1.0+x')).toBe(true)
+  })
+
+  it('rejects empty names, path separators, a leading separator and ..', () => {
+    expect(isValidFolderName('')).toBe(false)
+    expect(isValidFolderName('a/b')).toBe(false)
+    expect(isValidFolderName('../x')).toBe(false)
+    expect(isValidFolderName('-foo')).toBe(false)
+    expect(isValidFolderName('a..b')).toBe(false)
+  })
+})
+
+describe('folderNameFromRepo', () => {
+  it('lower-cases the repo name', () => {
+    expect(folderNameFromRepo('CodeGraph', 'Code Graph')).toBe('codegraph')
+  })
+
+  it('replaces characters the pattern forbids with a dash', () => {
+    expect(folderNameFromRepo('My@App', 'My App')).toBe('my-app')
+  })
+
+  it('keeps the pattern-allowed punctuation as-is', () => {
+    expect(folderNameFromRepo('My_App', 'My App')).toBe('my_app')
+  })
+
+  it('falls back to the display name when the repo name is blank', () => {
+    expect(folderNameFromRepo('  ', 'My App')).toBe('my-app')
+  })
+
+  it('falls back to app when the sanitized name is unusable', () => {
+    expect(folderNameFromRepo('_weird', 'Weird')).toBe('app')
+    expect(folderNameFromRepo('a..b', 'Dots')).toBe('app')
+    expect(folderNameFromRepo('', '')).toBe('app')
+  })
 })
 
 describe('installedPath', () => {
@@ -63,6 +122,15 @@ describe('installedPath', () => {
       launchCommand: '/home/u/Applications/App.AppImage'
     })
     expect(installedPath(app_)).toBe('/home/u/Applications/App.AppImage')
+  })
+
+  it('returns the primary binary path for an installed appFolder app', () => {
+    const app_ = app({
+      installType: InstallType.appFolder,
+      installedVersion: '1.0.0',
+      launchCommand: '/opt/my-app/bin/my-app'
+    })
+    expect(installedPath(app_)).toBe('/opt/my-app/bin/my-app')
   })
 
   it('returns null for an installed deb app even with a launchCommand', () => {

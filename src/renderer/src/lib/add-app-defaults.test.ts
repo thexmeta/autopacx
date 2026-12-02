@@ -81,6 +81,11 @@ describe('defaultAssetFilterPattern', () => {
     expect(defaultAssetFilterPattern('', 'amd64')).toBe('*amd64*')
   })
 
+  it('uses * for an appFolder install so every archive is offered', () => {
+    expect(defaultAssetFilterPattern('appFolder', 'amd64')).toBe('*')
+    expect(defaultAssetFilterPattern('appFolder', '')).toBe('*')
+  })
+
   it('falls back to * when no architecture is known', () => {
     expect(defaultAssetFilterPattern('binary', '')).toBe('*')
   })

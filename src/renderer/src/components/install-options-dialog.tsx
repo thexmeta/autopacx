@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 PlebOne
 
-import { useState, type JSX } from 'react'
+import { useEffect, useState, type JSX } from 'react'
 import type { InstallOptions } from '@core/index'
 import { InstallType } from '@core/models/install-type'
 import type { TrackedApp } from '@core/models/tracked-app'
@@ -10,16 +10,26 @@ import { useSettings } from '@renderer/src/hooks/use-settings'
 import {
   candidateMatchesDir,
   executableName,
+  FOLDER_NAME_ERROR,
+  folderNameFromRepo,
   installTargetBasename,
+  isValidFolderName,
   joinInstallTarget
 } from '@renderer/src/lib/install-options'
-import { Badge, Button, Dialog, Spinner, TextField } from './ui'
+import { Badge, Button, Checkbox, Dialog, Spinner, TextField } from './ui'
 
 export type InstallOptionsDialogProps = {
   app: TrackedApp
   busy: boolean
   onCancel: () => void
   onConfirm: (options: InstallOptions) => void
+  /**
+   * Path of the downloaded archive to inspect for an app-folder install. The
+   * dialog lists its executables so the user can pick which ones to link.
+   */
+  archivePath?: string | null
+  /** Already-inspected binaries; skips the `inspect-archive` round trip. */
+  binaries?: readonly string[] | null
 }
 
 /**
@@ -31,17 +41,26 @@ export type InstallOptionsDialogProps = {
  * one) pre-selected, and a custom path overrides the selection. The chosen
  * directory is always composed with the binary name into a full file path, so
  * a bare directory is never sent as the target. An AppImage is placed by the
- * installer, so it only shows a read-only note of where it will land. The
- * parent mounts this only while it is open, so the initial values are derived
- * once from the app without a reset effect.
+ * installer, so it only shows a read-only note of where it will land. An
+ * appFolder install is fixed to `/opt/<folder-name>` and opens in AUTO-DETECT
+ * mode: the folder name is derived from the repo name (read-only), and when the
+ * binary list is unknown it sends `selectedBinaries: null` so the backend
+ * auto-picks. Choosing "Manual" (or, while an archive was inspected, hand-
+ * picking binaries) overrides auto-detect; "Use auto-detected" re-derives the
+ * name and returns to auto mode. Cancelling installs nothing. The parent mounts
+ * this only while it is open, so the initial values are derived once from the
+ * app without a reset effect.
  */
 export function InstallOptionsDialog({
   app,
   busy,
   onCancel,
-  onConfirm
+  onConfirm,
+  archivePath = null,
+  binaries = null
 }: InstallOptionsDialogProps): JSX.Element {
   const isAppImage = app.installType === InstallType.appImage
+  const isAppFolder = app.installType === InstallType.appFolder
   const name = executableName(app)
 
   const [chosen, setChosen] = useState<string | null>(null)
@@ -50,6 +69,74 @@ export function InstallOptionsDialog({
   const [pathError, setPathError] = useState<string | undefined>(undefined)
   // Guards the one-time prefill of the default installation path.
   const [prefilled, setPrefilled] = useState(false)
+  // App-folder install state. The folder name opens in auto-detect mode: it is
+  // derived from the repo name and the field is read-only. Editing the name (or
+  // choosing Manual) flips `manualFolder` on, and "Use auto-detected" re-derives
+  // it and flips back so the dialog returns to the auto default.
+  const autoFolderName = folderNameFromRepo(app.repoName, app.displayName)
+  const [folderName, setFolderName] = useState(() => (isAppFolder ? autoFolderName : ''))
+  const [manualFolder, setManualFolder] = useState(false)
+  const [folderError, setFolderError] = useState<string | undefined>(undefined)
+  const [inspected, setInspected] = useState<string[] | null>(null)
+  const [inspectError, setInspectError] = useState<string | null>(null)
+  // Bumped by "Retry inspection" to re-run the `inspect-archive` round trip.
+  const [inspectAttempt, setInspectAttempt] = useState(0)
+  // `null` means "every discovered binary is selected" (the default).
+  const [selection, setSelection] = useState<string[] | null>(null)
+
+  const binariesFromProp = binaries !== null
+  const availableBinaries = binariesFromProp ? [...binaries].sort() : inspected
+  const checkedBinaries = selection ?? availableBinaries ?? []
+  // An appFolder source that resolves NO binary list is a failed inspection, not
+  // an empty archive: the main process reports a corrupt or unreadable archive
+  // as `appFolder` with no binaries (it never rejects the channel). This covers
+  // the prop case too, where no `inspect-archive` round trip runs at all.
+  const emptyBinaries: string | null =
+    isAppFolder && availableBinaries !== null && availableBinaries.length === 0
+      ? 'No binaries were found for this archive.'
+      : null
+  const shownInspectError = inspectError ?? emptyBinaries
+  // Derived rather than stored: the inspection is in flight until it resolves.
+  const inspecting =
+    isAppFolder && archivePath !== null && !binariesFromProp && inspected === null && !emptyBinaries
+
+  // An app-folder archive is inspected before anything is installed, so the
+  // user can choose which executables get a launcher, and an app-folder confirm
+  // is blocked until a binary list is known.
+  useEffect(() => {
+    if (!isAppFolder || archivePath === null || binariesFromProp) return
+    let cancelled = false
+    window.autopacx
+      .inspectArchive(archivePath)
+      .then((result) => {
+        if (!cancelled) setInspected([...result.binaries].sort())
+      })
+      .catch(() => {
+        if (!cancelled) setInspectError('Could not inspect the archive for binaries.')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isAppFolder, archivePath, binariesFromProp, inspectAttempt])
+
+  function retryInspection(): void {
+    setInspectError(null)
+    setInspectAttempt((attempt) => attempt + 1)
+  }
+
+  // Re-derive the folder name from the repo and return to auto-detect mode, so
+  // a name the user typed is discarded and the backend picks binaries again.
+  function useAutoFolder(): void {
+    setFolderName(autoFolderName)
+    setManualFolder(false)
+    setFolderError(undefined)
+  }
+
+  // A manual pick wins over auto-detect: entering Manual mode exposes the
+  // read-only field for editing without changing its value.
+  function chooseManualFolder(): void {
+    setManualFolder(true)
+  }
 
   const targets = useInstallTargets({ name, installType: app.installType })
   const candidates = targets.data?.candidates ?? []
@@ -104,9 +191,44 @@ export function InstallOptionsDialog({
   // A composed path that equals a candidate directory is a bare directory.
   const targetIsDirectory = candidates.some((candidate) => candidate.path === effectiveTarget)
 
+  // An app-folder confirm is blocked only while the inspection is in flight or
+  // after an explicit inspection failure (a rejection or an empty list). An
+  // unknown binary state is NOT blocking: it confirms with `selectedBinaries:
+  // null`, which the backend reads as "apply the recorded or auto selection".
+  const confirmBlocked = inspecting || shownInspectError !== null
   function handleConfirm(): void {
+    // gem-debt: every DOM path into this handler is already blocked by the
+    // Install button's `disabled`; drop this guard if a non-DOM caller ever
+    // (e.g. a form submit) bypasses it.
+    if (confirmBlocked) return
     if (isAppImage) {
       onConfirm({ targetPath: null, binaryName: null })
+      return
+    }
+    if (isAppFolder) {
+      const trimmed = folderName.trim()
+      if (trimmed.length === 0) {
+        setFolderError('Folder name is required')
+        return
+      }
+      if (!isValidFolderName(trimmed)) {
+        setFolderError(FOLDER_NAME_ERROR)
+        return
+      }
+      setFolderError(undefined)
+      // A known binary list sends the selection; an unknown one sends null so
+      // the backend applies its recorded or auto selection.
+      const selected = availableBinaries === null ? null : [...checkedBinaries].sort()
+      if (selected !== null && selected.length === 0) {
+        setFolderError('Select at least one binary to link')
+        return
+      }
+      onConfirm({
+        targetPath: null,
+        binaryName: null,
+        folderName: trimmed,
+        selectedBinaries: selected
+      })
       return
     }
     if (custom.length > 0 && !custom.startsWith('/')) {
@@ -133,9 +255,11 @@ export function InstallOptionsDialog({
       onClose={onCancel}
       title={`Install ${app.displayName}`}
       description={
-        isAppImage
-          ? 'AutoPacX installs this AppImage for you.'
-          : 'Choose where the binary is installed.'
+        isAppFolder
+          ? 'AutoPacX installs this app folder under /opt.'
+          : isAppImage
+            ? 'AutoPacX installs this AppImage for you.'
+            : 'Choose where the binary is installed.'
       }
       size="md"
       footer={
@@ -143,13 +267,96 @@ export function InstallOptionsDialog({
           <Button variant="ghost" onClick={onCancel} disabled={busy}>
             Cancel
           </Button>
-          <Button variant="primary" onClick={handleConfirm} disabled={busy}>
+          <Button variant="primary" onClick={handleConfirm} disabled={busy || confirmBlocked}>
             {busy ? 'Installing…' : 'Install'}
           </Button>
         </>
       }
     >
-      {isAppImage ? (
+      {isAppFolder ? (
+        <div className="space-y-3">
+          <p className="text-xs text-muted">
+            Will install to{' '}
+            <code className="break-all">{`/opt/${folderName.trim() || '<name>'}`}</code> with a
+            launcher in /usr/bin and a desktop entry.
+          </p>
+          <div className="flex items-start gap-2">
+            <div className="flex-1">
+              <TextField
+                label="Folder name"
+                hint="Directory under /opt; a /usr/bin symlink and a desktop entry are created"
+                value={folderName}
+                error={folderError}
+                readOnly={!manualFolder}
+                onChange={(event) => {
+                  setFolderName(event.target.value)
+                  if (folderError) setFolderError(undefined)
+                }}
+              />
+            </div>
+            <div className="pt-5">
+              {manualFolder ? (
+                <Button variant="ghost" size="small" onClick={useAutoFolder} disabled={busy}>
+                  Use auto-detected
+                </Button>
+              ) : (
+                <Button variant="ghost" size="small" onClick={chooseManualFolder} disabled={busy}>
+                  Manual
+                </Button>
+              )}
+            </div>
+          </div>
+          {manualFolder ? null : (
+            <p className="text-2xs text-muted">
+              <Badge tone="success">Auto-detected</Badge> Folder name and binaries are picked for
+              you; choose Manual to edit.
+            </p>
+          )}
+          {inspecting ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-2 text-xs text-muted"
+            >
+              <Spinner />
+              <span>Inspecting archive…</span>
+            </div>
+          ) : shownInspectError !== null ? (
+            <div className="flex items-center gap-2">
+              <p className="text-xs text-red">{shownInspectError}</p>
+              {archivePath !== null ? (
+                <Button variant="ghost" size="small" onClick={retryInspection} disabled={busy}>
+                  Retry inspection
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          {availableBinaries !== null && availableBinaries.length > 1 ? (
+            <fieldset className="space-y-1">
+              <legend className="text-xs font-medium text-secondary">Binaries to link</legend>
+              <p className="text-2xs text-muted">
+                The first selected binary becomes the primary launcher.
+              </p>
+              {availableBinaries.map((binary) => (
+                <Checkbox
+                  key={binary}
+                  label={binary}
+                  checked={checkedBinaries.includes(binary)}
+                  onChange={(event) => {
+                    setSelection((current) => {
+                      const base = current ?? availableBinaries
+                      const next = event.target.checked
+                        ? [...base, binary]
+                        : base.filter((entry) => entry !== binary)
+                      return [...new Set(next)].sort()
+                    })
+                  }}
+                />
+              ))}
+            </fieldset>
+          ) : null}
+        </div>
+      ) : isAppImage ? (
         <p className="text-xs text-muted">
           Will install to <code className="break-all">{`<app data>/appimages/${name}`}</code>.
         </p>

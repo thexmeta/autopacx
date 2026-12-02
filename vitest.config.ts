@@ -47,6 +47,7 @@ export default defineConfig({
     include: [
       'src/test/**/*.test.ts',
       'src/main/**/*.test.ts',
+      'src/preload/**/*.test.ts',
       'src/core/**/*.test.ts',
       'src/renderer/**/*.test.{ts,tsx}'
     ]

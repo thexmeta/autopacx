@@ -30,6 +30,7 @@ export function createMockApi(overrides: Record<string, unknown> = {}): Record<s
     uninstallApp: vi.fn().mockResolvedValue(undefined),
     uninstallDebPackage: vi.fn().mockResolvedValue(undefined),
     getInstallTargets: vi.fn().mockResolvedValue({ candidates: [], defaultPath: null }),
+    inspectArchive: vi.fn().mockResolvedValue({ installType: 'appFolder', binaries: [] }),
     checkAppUpdate: vi.fn().mockResolvedValue({}),
     checkDebUpdate: vi.fn().mockResolvedValue(null),
     checkAllUpdates: vi.fn().mockResolvedValue({

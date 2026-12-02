@@ -29,6 +29,24 @@ describe('AddAppDialog', () => {
     expect(addApp).not.toHaveBeenCalled()
   })
 
+  it('offers the App Folder install type and forwards the selection', async () => {
+    const addApp = vi.fn().mockResolvedValue(1)
+    installMockApi({ addApp, getSettings: vi.fn().mockResolvedValue(settings()) })
+
+    renderWithProviders(<AddAppDialog open onClose={() => {}} />)
+
+    expect(await screen.findByRole('option', { name: 'App Folder' })).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('Repository'), { target: { value: 'owner/repo' } })
+    fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'My App' } })
+    fireEvent.change(screen.getByLabelText('Install type'), { target: { value: 'appFolder' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add app' }))
+
+    await waitFor(() =>
+      expect(addApp).toHaveBeenCalledWith(expect.objectContaining({ installType: 'appFolder' }))
+    )
+  })
+
   it('parses the repository field and sends the mapped input with defaults', async () => {
     const addApp = vi.fn().mockResolvedValue(1)
     const onClose = vi.fn()

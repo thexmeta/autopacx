@@ -222,4 +222,435 @@ describe('InstallOptionsDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Install' }))
     expect(onConfirm).toHaveBeenCalledWith({ targetPath: null, binaryName: null })
   })
+
+  it('prefills the folder name and confirms an appFolder install without a target', () => {
+    installMockApi()
+    const onConfirm = vi.fn()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder', repoName: 'CodeGraph', displayName: 'Code Graph' })}
+        busy={false}
+        binaries={['codegraph']}
+        onCancel={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+
+    expect(screen.getByLabelText('Folder name')).toHaveValue('codegraph')
+    expect(screen.getByText('/opt/codegraph')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Custom path')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+    expect(onConfirm).toHaveBeenCalledWith({
+      targetPath: null,
+      binaryName: null,
+      folderName: 'codegraph',
+      selectedBinaries: ['codegraph']
+    })
+  })
+
+  it('sanitizes the prefilled folder name like the spec asks', () => {
+    installMockApi()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder', repoName: 'My@App', displayName: 'My App' })}
+        busy={false}
+        onCancel={() => {}}
+        onConfirm={() => {}}
+      />
+    )
+
+    expect(screen.getByLabelText('Folder name')).toHaveValue('my-app')
+  })
+
+  it('rejects a folder name with a path separator without confirming', () => {
+    installMockApi()
+    const onConfirm = vi.fn()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder' })}
+        busy={false}
+        binaries={['myapp']}
+        onCancel={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+
+    fireEvent.change(screen.getByLabelText('Folder name'), { target: { value: 'a/b' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+
+    expect(onConfirm).not.toHaveBeenCalled()
+    expect(
+      screen.getByText('Use only letters, digits and + . _ -; no slashes or ".."')
+    ).toBeInTheDocument()
+  })
+
+  it('inspects the archive and sends the selected binaries', async () => {
+    const inspectArchive = vi
+      .fn()
+      .mockResolvedValue({ installType: 'appFolder', binaries: ['bin/tool', 'bin/helper'] })
+    installMockApi({ inspectArchive })
+    const onConfirm = vi.fn()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder' })}
+        busy={false}
+        archivePath="/tmp/app.tar.gz"
+        onCancel={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+
+    // All discovered binaries start selected, sorted by archive-relative path.
+    expect(await screen.findByLabelText('bin/helper')).toBeChecked()
+    expect(screen.getByLabelText('bin/tool')).toBeChecked()
+    expect(inspectArchive).toHaveBeenCalledWith('/tmp/app.tar.gz')
+
+    fireEvent.click(screen.getByLabelText('bin/helper'))
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+
+    expect(onConfirm).toHaveBeenCalledWith({
+      targetPath: null,
+      binaryName: null,
+      folderName: 'myrepo',
+      selectedBinaries: ['bin/tool']
+    })
+  })
+
+  it('uses pre-inspected binaries without asking the main process', () => {
+    const inspectArchive = vi.fn()
+    installMockApi({ inspectArchive })
+    const onConfirm = vi.fn()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder' })}
+        busy={false}
+        binaries={['z-bin', 'a-bin']}
+        onCancel={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+
+    expect(inspectArchive).not.toHaveBeenCalled()
+    expect(screen.getByLabelText('a-bin')).toBeChecked()
+
+    fireEvent.click(screen.getByLabelText('z-bin'))
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+
+    expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({ selectedBinaries: ['a-bin'] }))
+  })
+
+  it('shows no binary picker for a single-binary archive', () => {
+    installMockApi()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder' })}
+        busy={false}
+        binaries={['only-bin']}
+        onCancel={() => {}}
+        onConfirm={() => {}}
+      />
+    )
+
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
+  })
+
+  it('keeps Install disabled and refuses to confirm while the archive is being inspected', async () => {
+    // inspectArchive never settles: the dialog stays in the inspecting state.
+    const inspectArchive = vi.fn().mockReturnValue(new Promise(() => {}))
+    installMockApi({ inspectArchive })
+    const onConfirm = vi.fn()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder' })}
+        busy={false}
+        archivePath="/tmp/app.tar.gz"
+        onCancel={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+
+    expect(inspectArchive).toHaveBeenCalledWith('/tmp/app.tar.gz')
+    expect(screen.getByText('Inspecting archive…')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Install' })).toBeDisabled()
+
+    // The handler itself refuses too, not just the disabled attribute.
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+    expect(onConfirm).not.toHaveBeenCalled()
+  })
+
+  it('treats an unreadable archive as a failed inspection and never confirms', async () => {
+    // The main process reports a corrupt archive as appFolder with no binaries.
+    const inspectArchive = vi
+      .fn()
+      .mockResolvedValue({ installType: 'appFolder', binaries: [] as string[] })
+    installMockApi({ inspectArchive })
+    const onConfirm = vi.fn()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder' })}
+        busy={false}
+        archivePath="/tmp/app.tar.gz"
+        onCancel={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+
+    expect(
+      await screen.findByText('No binaries were found for this archive.')
+    ).toBeInTheDocument()
+    const install = screen.getByRole('button', { name: 'Install' })
+    expect(install).toBeDisabled()
+
+    fireEvent.click(install)
+    expect(onConfirm).not.toHaveBeenCalled()
+  })
+
+  it('confirms with selectedBinaries:null when no binaries are known (backend auto-pick)', () => {
+    installMockApi()
+    const onConfirm = vi.fn()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder' })}
+        busy={false}
+        onCancel={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+
+    const install = screen.getByRole('button', { name: 'Install' })
+    expect(install).toBeEnabled()
+
+    fireEvent.click(install)
+    expect(onConfirm).toHaveBeenCalledWith({
+      targetPath: null,
+      binaryName: null,
+      folderName: 'myrepo',
+      selectedBinaries: null
+    })
+  })
+
+  it('confirms with the selected binaries when a choice list is known', () => {
+    installMockApi()
+    const onConfirm = vi.fn()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder' })}
+        busy={false}
+        binaries={['a-bin', 'b-bin']}
+        onCancel={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+
+    fireEvent.click(screen.getByLabelText('b-bin'))
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+
+    expect(onConfirm).toHaveBeenCalledWith({
+      targetPath: null,
+      binaryName: null,
+      folderName: 'myrepo',
+      selectedBinaries: ['a-bin']
+    })
+  })
+
+  it('retries a failed inspection and confirms once it succeeds', async () => {
+    const inspectArchive = vi
+      .fn()
+      .mockResolvedValueOnce({ installType: 'appFolder', binaries: [] as string[] })
+      .mockResolvedValueOnce({ installType: 'appFolder', binaries: ['bin/tool', 'bin/helper'] })
+    installMockApi({ inspectArchive })
+    const onConfirm = vi.fn()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder' })}
+        busy={false}
+        archivePath="/tmp/app.tar.gz"
+        onCancel={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry inspection' }))
+    await screen.findByLabelText('bin/helper')
+
+    expect(inspectArchive).toHaveBeenCalledTimes(2)
+    const install = screen.getByRole('button', { name: 'Install' })
+    expect(install).toBeEnabled()
+
+    fireEvent.click(screen.getByLabelText('bin/helper'))
+    fireEvent.click(install)
+
+    expect(onConfirm).toHaveBeenCalledWith({
+      targetPath: null,
+      binaryName: null,
+      folderName: 'myrepo',
+      selectedBinaries: ['bin/tool']
+    })
+  })
+
+  it('aborts on cancel with no install confirmed and no privileged call', async () => {
+    const inspectArchive = vi
+      .fn()
+      .mockResolvedValue({ installType: 'appFolder', binaries: ['a-bin', 'b-bin'] })
+    const api = installMockApi({ inspectArchive })
+    const onConfirm = vi.fn()
+    const onCancel = vi.fn()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'appFolder' })}
+        busy={false}
+        archivePath="/tmp/app.tar.gz"
+        onCancel={onCancel}
+        onConfirm={onConfirm}
+      />
+    )
+
+    await screen.findByLabelText('a-bin')
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    expect(onCancel).toHaveBeenCalledTimes(1)
+    expect(onConfirm).not.toHaveBeenCalled()
+    expect(api.installApp).not.toHaveBeenCalled()
+  })
+
+  describe('auto-detect mode', () => {
+    it('defaults to auto-detect: the folder field opens pre-derived and holds no manual edit', () => {
+      installMockApi()
+
+      renderWithProviders(
+        <InstallOptionsDialog
+          app={app({ installType: 'appFolder', repoName: 'My@App', displayName: 'My App' })}
+          busy={false}
+          onCancel={() => {}}
+          onConfirm={() => {}}
+        />
+      )
+
+      // Red if auto-detect stops being the default: a manual-only initial state
+      // would leave the field blank or editable rather than derived.
+      const field = screen.getByLabelText('Folder name')
+      expect(field).toHaveValue('my-app')
+      expect(field).toHaveAttribute('readonly')
+      expect(screen.getByText('Auto-detected')).toBeInTheDocument()
+    })
+
+    it('confirms an untouched dialog with the derived folder name (no manual override needed)', () => {
+      installMockApi()
+      const onConfirm = vi.fn()
+
+      renderWithProviders(
+        <InstallOptionsDialog
+          app={app({ installType: 'appFolder', repoName: 'CodeGraph', displayName: 'Code Graph' })}
+          busy={false}
+          onCancel={() => {}}
+          onConfirm={onConfirm}
+        />
+      )
+
+      fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+      // No manual edit → the backend auto-picks binaries (selectedBinaries:null).
+      expect(onConfirm).toHaveBeenCalledWith({
+        targetPath: null,
+        binaryName: null,
+        folderName: 'codegraph',
+        selectedBinaries: null
+      })
+    })
+
+    it('re-derives the folder name so the backend auto-picks after a manual edit is discarded', () => {
+      installMockApi()
+      const onConfirm = vi.fn()
+
+      renderWithProviders(
+        <InstallOptionsDialog
+          app={app({ installType: 'appFolder', repoName: 'CodeGraph', displayName: 'Code Graph' })}
+          busy={false}
+          onCancel={() => {}}
+          onConfirm={onConfirm}
+        />
+      )
+
+      fireEvent.click(screen.getByRole('button', { name: /Manual/ }))
+      const field = screen.getByLabelText('Folder name')
+      fireEvent.change(field, { target: { value: 'other' } })
+      expect(field).toHaveValue('other')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Use auto-detected' }))
+
+      // Reset to the derived value AND back to auto mode, so no override is sent.
+      expect(screen.getByLabelText('Folder name')).toHaveValue('codegraph')
+      expect(screen.getByText('Auto-detected')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+      expect(onConfirm).toHaveBeenCalledWith({
+        targetPath: null,
+        binaryName: null,
+        folderName: 'codegraph',
+        selectedBinaries: null
+      })
+    })
+
+    it('sends a hand-edited folder name in manual mode', () => {
+      installMockApi()
+      const onConfirm = vi.fn()
+
+      renderWithProviders(
+        <InstallOptionsDialog
+          app={app({ installType: 'appFolder', repoName: 'CodeGraph', displayName: 'Code Graph' })}
+          busy={false}
+          onCancel={() => {}}
+          onConfirm={onConfirm}
+        />
+      )
+
+      fireEvent.click(screen.getByRole('button', { name: /Manual/ }))
+      fireEvent.change(screen.getByLabelText('Folder name'), { target: { value: 'custom' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+
+      expect(onConfirm).toHaveBeenCalledWith({
+        targetPath: null,
+        binaryName: null,
+        folderName: 'custom',
+        selectedBinaries: null
+      })
+    })
+
+    it('lets a manual binary pick win over auto-detect', () => {
+      installMockApi()
+      const onConfirm = vi.fn()
+
+      renderWithProviders(
+        <InstallOptionsDialog
+          app={app({ installType: 'appFolder', repoName: 'CodeGraph', displayName: 'Code Graph' })}
+          busy={false}
+          binaries={['a-bin', 'b-bin']}
+          onCancel={() => {}}
+          onConfirm={onConfirm}
+        />
+      )
+
+      fireEvent.click(screen.getByLabelText('b-bin'))
+      fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+
+      expect(onConfirm).toHaveBeenCalledWith({
+        targetPath: null,
+        binaryName: null,
+        folderName: 'codegraph',
+        selectedBinaries: ['a-bin']
+      })
+    })
+  })
 })

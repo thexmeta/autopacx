@@ -1,6 +1,6 @@
 {
   "name": "autopacx",
-  "version": "0.2.0-beta",
+  "version": "0.2.1-beta",
   "description": "AutoPacX — a GitHub-release package manager for Linux",
   "license": "MIT",
   "author": "PlebOne",
@@ -30,6 +30,7 @@
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "tailwind-merge": "^3.7.0",
+    "undici": "^7.30.1",
     "zod": "^4.6.5"
   },
   "devDependencies": {

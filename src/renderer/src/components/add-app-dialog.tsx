@@ -93,7 +93,8 @@ const INSTALL_TYPE_OPTIONS = [
   { value: '', label: 'Not specified' },
   { value: 'appImage', label: 'AppImage' },
   { value: 'binary', label: 'Binary' },
-  { value: 'deb', label: 'DEB' }
+  { value: 'deb', label: 'DEB' },
+  { value: 'appFolder', label: 'App Folder' }
 ] as const
 
 /** Visual "required" affordance; the native `required` attr carries the semantics. */

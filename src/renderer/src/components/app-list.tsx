@@ -14,7 +14,7 @@ import { useActions } from '@renderer/src/hooks/use-actions'
 import { useApps } from '@renderer/src/hooks/use-apps'
 import { totalCheckedItems } from '@renderer/src/hooks/use-ipc-events'
 import { formatDate } from '@renderer/src/lib/format-date'
-import { installedPath, needsInstallTarget } from '@renderer/src/lib/install-options'
+import { installedPath, needsInstallOptions } from '@renderer/src/lib/install-options'
 import { BatchActionBar } from './batch-action-bar'
 import { DialogFallback } from './lazy-dialog'
 import { useNotifications } from './notifications'
@@ -101,10 +101,11 @@ function TrackedAppRow({
   const busy = installing || uninstalling || launching || checking
   const installPath = installedPath(app)
 
-  // A raw-binary install needs a destination; every other type installs to its
-  // own location, so it goes straight through.
+  // A binary install needs a destination and an appFolder install needs its
+  // folder name (plus a binary pick); every other type installs to its own
+  // location, so it goes straight through.
   function requestInstall(): void {
-    if (needsInstallTarget(app.installType)) {
+    if (needsInstallOptions(app.installType)) {
       setOptionsOpen(true)
     } else {
       installApp.mutate({ app })

@@ -7,7 +7,7 @@ import type { TrackedApp } from '@core/models/tracked-app'
 import { installTypeDisplayName } from '@core/models/install-type'
 import { useActions } from '@renderer/src/hooks/use-actions'
 import { formatDate } from '@renderer/src/lib/format-date'
-import { needsInstallTarget } from '@renderer/src/lib/install-options'
+import { needsInstallOptions } from '@renderer/src/lib/install-options'
 import { DialogFallback } from './lazy-dialog'
 import { useNotifications } from './notifications'
 import { InfoRow } from './info-row'
@@ -64,9 +64,10 @@ export function AppDetailsDialog({
   async function run(action: 'install' | 'uninstall' | 'launch' | 'check'): Promise<void> {
     if (app == null) return
     if (action === 'install') {
-      // A raw-binary install needs a destination; every other type installs to
-      // its own location, so it goes straight through.
-      if (needsInstallTarget(app.installType)) {
+      // A binary install needs a destination and an appFolder install needs its
+      // folder name; every other type installs to its own location, so it goes
+      // straight through.
+      if (needsInstallOptions(app.installType)) {
         setOptionsOpen(true)
       } else {
         await install()

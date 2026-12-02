@@ -3,7 +3,7 @@
 // Copyright (c) 2024 PlebOne
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, screen } from '@testing-library/react'
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { InstallType } from '@core/models/install-type'
 import { TrackedApp } from '@core/models/tracked-app'
@@ -187,5 +187,33 @@ describe('AppList', () => {
 
     await screen.findByText('Uninstalled Binary')
     expect(screen.queryByText(/Path:/)).not.toBeInTheDocument()
+  })
+
+  it('asks for the /opt folder name before installing an appFolder app', async () => {
+    const installApp = vi.fn().mockResolvedValue({})
+    installMockApi({
+      installApp,
+      getApps: vi
+        .fn()
+        .mockResolvedValue([
+          appWire({ id: 1, displayName: 'Folder App', installType: InstallType.appFolder })
+        ])
+    })
+
+    renderWithProviders(<AppList />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Install Folder App' }))
+
+    expect(await screen.findByLabelText('Folder name')).toHaveValue('repo')
+    expect(installApp).not.toHaveBeenCalled()
+
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Install' }))
+
+    await waitFor(() =>
+      expect(installApp).toHaveBeenCalledWith(
+        expect.objectContaining({ display_name: 'Folder App' }),
+        expect.objectContaining({ folderName: 'repo', targetPath: null })
+      )
+    )
   })
 })

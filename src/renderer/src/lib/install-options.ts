@@ -18,10 +18,42 @@ export function executableName(app: TrackedApp): string {
 }
 
 /**
+ * The pattern a `/opt/<folder-name>` app-folder install accepts. Mirrors
+ * `PACKAGE_NAME_PATTERN` in `src/main/services/privileged-helper.ts`; the main
+ * process re-checks it, the renderer needs it only to fail fast.
+ */
+const FOLDER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9+._-]*$/
+
+/**
+ * Whether `value` can name the `/opt/<folder-name>` directory of an app-folder
+ * install. `..` is rejected explicitly on top of the pattern, so a name can
+ * never climb out of `/opt`.
+ */
+export function isValidFolderName(value: string): boolean {
+  return FOLDER_NAME_PATTERN.test(value) && !value.includes('..')
+}
+
+/**
+ * The folder name an app-folder install starts with (REQ-021): the repo name,
+ * else the display name, lower-cased with every character outside
+ * `[a-z0-9+._-]` replaced by `-`. Anything the pattern still refuses (e.g. a
+ * leading `-`, or `..`) falls back to `app`.
+ */
+export function folderNameFromRepo(repoName: string, displayName: string): string {
+  const source = (repoName.trim().length > 0 ? repoName : displayName).trim()
+  const sanitized = source.toLowerCase().replace(/[^a-z0-9+._-]/g, '-')
+  return isValidFolderName(sanitized) ? sanitized : 'app'
+}
+
+/** The error shown when a typed folder name cannot be installed under `/opt`. */
+export const FOLDER_NAME_ERROR = 'Use only letters, digits and + . _ -; no slashes or ".."'
+
+/**
  * Whether the user must choose a destination for `type`.
  *
  * Only a raw binary install needs one: the package-managed types (deb, rpm,
- * flatpak) and AppImage place their own files and ignore the path. Mirrors
+ * flatpak) and AppImage place their own files and ignore the path, while an
+ * appFolder install is fixed to `/opt/<folder-name>`. Mirrors
  * `needsInstallTarget` in `upgrade_flow.dart`.
  */
 export function needsInstallTarget(type: string | null): boolean {
@@ -29,16 +61,31 @@ export function needsInstallTarget(type: string | null): boolean {
 }
 
 /**
+ * Whether installing `type` has to open the install-options dialog first.
+ *
+ * A binary install asks for its destination; an appFolder install asks for the
+ * folder name (and, for a multi-binary archive, which binaries to link). Every
+ * other type installs without any input.
+ */
+export function needsInstallOptions(type: string | null): boolean {
+  return type === InstallType.binary || type === InstallType.appFolder
+}
+
+/**
  * The persisted absolute install path for `app`, or `null` when it has none.
  *
- * Only `binary` and `appImage` installs store an absolute path in
+ * Only `binary`, `appImage` and `appFolder` installs store an absolute path in
  * `launchCommand`; every other install type either stores a command name (deb)
  * or nothing at all. The add-time repo-name guess is not a path either, so the
  * app must additionally be installed.
  */
 export function installedPath(app: TrackedApp): string | null {
   if (!app.isInstalled) return null
-  if (app.installType !== InstallType.binary && app.installType !== InstallType.appImage) {
+  if (
+    app.installType !== InstallType.binary &&
+    app.installType !== InstallType.appImage &&
+    app.installType !== InstallType.appFolder
+  ) {
     return null
   }
   const token = firstToken(app.launchCommand)

@@ -11,10 +11,12 @@
 #
 # Design rules, mirroring src/main/services/privileged-helper.ts:
 #   * A strict verb protocol; an unknown verb exits 2.
-#   * Every path argument is canonicalised with `readlink -f` and required to be
+#   * Every path argument is canonicalised with `readlink -m` and required to be
 #     under a fixed allowlist, so `..`, symlinks and sibling-prefix tricks can
 #     never escape the app's own directories.
 #   * Package names must match ^[A-Za-z0-9][A-Za-z0-9+._-]*$.
+#   * An app folder lives at exactly /opt/<name> and is only ever deleted when
+#     it carries the .autopacx-appfolder marker this helper wrote.
 #   * No `eval`; no unvalidated value is ever interpolated into a command.
 #
 # It is installed root:root 0755 at /usr/lib/autopacx/autopacx-helper by the
@@ -22,6 +24,10 @@
 # harmless: the underlying commands will simply fail.
 
 set -eu
+
+# Scratch directory used by appfolder-install for extraction; cleaned on exit.
+work=""
+trap '[ -z "${work:-}" ] || /usr/bin/rm -rf -- "$work"' EXIT
 
 fail() {
     echo "autopacx-helper: $1" >&2
@@ -46,16 +52,18 @@ caller_home="$(/usr/bin/getent passwd "$caller_uid" 2>/dev/null | /usr/bin/cut -
 caller_user="$(/usr/bin/getent passwd "$caller_uid" 2>/dev/null | /usr/bin/cut -d: -f1)" || true
 [ -n "$caller_user" ] || caller_user="root"
 
-# Canonicalise a path, falling back to the literal value when the path (or its
-# parent) does not exist yet — which is the normal case for a destination that
-# is about to be created.
+# Canonicalise a path. `readlink -m` resolves `..` and symlinks even when the
+# path (or its parent) does not exist yet — which is the normal case for a
+# destination that is about to be created. We deliberately do NOT fall back to
+# the raw input: `readlink -f` returns empty for a path whose intermediate
+# component is missing, and the raw string can still pass the `under()` prefix
+# check (e.g. `/opt/a/../target`), which would bypass the allowlist.
 canon() {
-    _resolved="$(/usr/bin/readlink -f -- "$1" 2>/dev/null)" || true
-    if [ -n "$_resolved" ]; then
-        printf '%s\n' "$_resolved"
-    else
-        printf '%s\n' "$1"
-    fi
+    # `_resolved` is cleared first: an empty match leaves `readlink` silent, and
+    # the caller's `$(...) || true` must not inherit a stale value.
+    _resolved=""
+    _resolved="$(/usr/bin/readlink -m -- "$1" 2>/dev/null)" || true
+    printf '%s\n' "${_resolved:-}"
 }
 
 # Whether $2 is exactly $1 or a child of $1.
@@ -85,6 +93,46 @@ valid_package() {
         '' | [!A-Za-z0-9]* | *[!A-Za-z0-9+._-]*) return 1 ;;
         *) return 0 ;;
     esac
+}
+
+# App folders live at exactly /opt/<one-component> and carry a marker file, so
+# appfolder-remove can tell an autopacx tree from another vendor's /opt tree.
+APPFOLDER_ROOT="/opt"
+APPFOLDER_MARKER=".autopacx-appfolder"
+
+# Exactly /opt/<name>: one component, package-name grammar, nothing nested and
+# no other install root (so /usr/share or /opt/a/b is never a destination).
+valid_appfolder_dest() {
+    case "$1" in
+        "$APPFOLDER_ROOT"/*) _folder="${1#"$APPFOLDER_ROOT"/}" ;;
+        *) return 1 ;;
+    esac
+    case "$_folder" in
+        '' | */* | [!A-Za-z0-9]* | *[!A-Za-z0-9+._-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Member names of an archive, one per line, without extracting anything.
+list_archive_members() {
+    case "$1" in
+        *.zip) /usr/bin/unzip -Z1 "$1" ;;
+        *) /usr/bin/tar -tf "$1" ;;
+    esac
+}
+
+# An archive-relative path: non-empty, not absolute, no control characters, no
+# backslash and no '..' path SEGMENT. A '..' inside a component (a..b/README) is
+# a legitimate member and stays accepted; only a whole '..' component is an
+# escape. `case` with the path wrapped in slashes matches that component.
+valid_relpath() {
+    case "$1" in
+        '' | /* | *\\* | *[[:cntrl:]]*) return 1 ;;
+    esac
+    case "/$1/" in
+        */../*) return 1 ;;
+    esac
+    return 0
 }
 
 # Run pacstall as root. Because this helper already runs as root (EUID 0),
@@ -141,8 +189,296 @@ atomic-install)
     [ ! -d "$dest" ] || fail "atomic-install destination is a directory"
     # `install` alone is not atomic (it unlinks the destination); `mv` within
     # the same directory is an atomic rename(2), so the target is either the old
-    # binary or the new one, never absent or half-written.
-    /usr/bin/install -m 755 -- "$src" "$dest.autopacx-new" && /usr/bin/mv -f -- "$dest.autopacx-new" "$dest"
+    # binary or the new one, never absent or half-written. Two statements, not
+    # one `&&` line: a failure inside an `&&` list would not stop the script.
+    /usr/bin/install -m 755 -- "$src" "$dest.autopacx-new"
+    /usr/bin/mv -f -- "$dest.autopacx-new" "$dest"
+    ;;
+
+appfolder-install)
+    if [ "$#" -lt 6 ] || [ $(( ($# - 4) % 2 )) -ne 0 ]; then
+        fail "appfolder-install expects <archive> <dest-dir> <desktop-src> <desktop-dest> <binary-relpath> <symlink> [...]"
+    fi
+    archive_src="$(canon "$1")"
+    dest_dir="$(canon "$2")"
+    desktop_src="$(canon "$3")"
+    desktop_dest="$(canon "$4")"
+    primary_rel="$5"
+    under_any "$archive_src" $DOWNLOAD_ROOTS || fail "appfolder-install archive is outside the downloads directory"
+    [ -f "$archive_src" ] || fail "appfolder-install archive is not a regular file"
+    # Exactly /opt/<name>: no nested path and no other install root, so this can
+    # never replace /usr/bin, /usr/share or another vendor's /opt tree.
+    valid_appfolder_dest "$dest_dir" || fail "appfolder-install destination must be exactly /opt/<name>"
+    under_any "$desktop_src" $DOWNLOAD_ROOTS || fail "appfolder-install desktop source is outside the downloads directory"
+    [ -f "$desktop_src" ] || fail "appfolder-install desktop source is not a regular file"
+    under_any "$desktop_dest" $INSTALL_ROOTS || fail "appfolder-install desktop destination is outside the allowed install directories"
+
+    # A pre-existing destination is replaced only when a previous autopacx
+    # install left its marker; an unmarked /opt/<name> belongs to somebody else
+    # (for example /opt/google) and is never deleted.
+    if [ -e "$dest_dir" ]; then
+        [ -d "$dest_dir" ] || fail "appfolder-install destination exists and is not a directory"
+        _marker="$dest_dir/$APPFOLDER_MARKER"
+        # Order matters: the unmarked case is refused before ownership is even
+        # considered, so a directory that is not ours is reported as "not
+        # installed by autopacx". Both refusals are true for a foreign unmarked
+        # tree and the message is the caller's only explanation.
+        [ -f "$_marker" ] || fail "appfolder-install refuses to replace a folder that was not installed by autopacx"
+        [ -O "$dest_dir" ] || fail "appfolder-install destination is not owned by root"
+        [ -O "$_marker" ] || fail "appfolder-install destination marker is not owned by root"
+    fi
+
+    staging_root="$(canon "$APP_DATA/staging")"
+    /usr/bin/mkdir -p -- "$staging_root" || fail "appfolder-install cannot create the staging directory"
+    work="$(/usr/bin/mktemp -d "$staging_root/appfolder.XXXXXX")" || fail "appfolder-install cannot create a temporary directory"
+    extract="$work/extract"
+    pairs="$work/pairs"
+    /usr/bin/mkdir -p -- "$extract"
+    : > "$pairs"
+
+    # Validate every binary/symlink pair before touching the filesystem, and
+    # apply the collision rule against the directory the link will point at, so
+    # a stale link to an earlier install is accepted while somebody else's binary
+    # or an unrelated link is refused.
+    shift 4
+    _seen_links=" "
+    while [ "$#" -gt 0 ]; do
+        rel="$1"
+        link="$2"
+        target="$dest_dir/$rel"
+        valid_relpath "$rel" || fail "appfolder-install binary path must be relative without .. or backslashes"
+        # The link name is what lands in /usr/bin, so it must obey the same
+        # grammar as a package name: no spaces, no leading dash, no path tricks.
+        _link_name="${link##*/}"
+        valid_package "$_link_name" || fail "appfolder-install symlink basename must be a valid package name"
+        # The pairs come from the caller, so a link offered twice must not be
+        # silently deduplicated by `sed`: the argv is the record of what exists.
+        case "$_seen_links" in
+            *" $link "*) fail "appfolder-install symlink path is listed more than once" ;;
+        esac
+        _seen_links="$_seen_links$link "
+        # A real file there is somebody else's binary: never replaced (`ln -f`
+        # would unlink it). A link is ours only when it resolves inside this
+        # app's own directory: the previous install's link resolves inside the
+        # tree, an unrelated one does not. The link itself is used verbatim, never
+        # the resolved target, because `ln -sfn src dst` fails when both name the
+        # same file and an update finds the link already pointing at the new
+        # binary.
+        if [ ! -L "$link" ] && [ -e "$link" ]; then
+            fail "appfolder-install symlink path exists and is not a symlink"
+        fi
+        if [ -L "$link" ]; then
+            _resolved_link="$(canon "$link")"
+            if [ "$_resolved_link" != "$target" ] && ! under "$dest_dir" "$_resolved_link"; then
+                fail "appfolder-install symlink points outside the app tree"
+            fi
+        fi
+        under_any "$link" $INSTALL_ROOTS || fail "appfolder-install symlink is outside the allowed install directories"
+        _link_dir="$(printf '%s' "$link" | /usr/bin/sed -e 's|/[^/]*$||')"
+        [ -n "$_link_dir" ] || _link_dir="/"
+        [ ! -e "$target" ] || [ -O "$target" ] || fail "appfolder-install would replace a binary that is not owned by root"
+        [ -w "$_link_dir" ] || fail "appfolder-install cannot write the symlink directory"
+        printf '%s\t%s\n' "$rel" "$link" >> "$pairs"
+        shift 2
+    done
+
+    # Member containment: refuse absolute and '..' member names before anything
+    # is extracted as root, then refuse a symlink member whose target resolves
+    # outside the scratch dir. The final `|| [ -n ... ]` is what catches an empty
+    # name: the end-of-file read returns non-zero, so only that branch runs.
+    list_archive_members "$archive_src" > "$work/members" || fail "appfolder-install could not list the archive members"
+    while IFS= read -r _member || [ -n "$_member" ]; do
+        valid_relpath "$_member" || fail "appfolder-install archive member escapes the extraction directory"
+    done < "$work/members"
+
+    case "$archive_src" in
+        *.tar.gz | *.tgz | *.tar.xz | *.txz | *.tar.bz2 | *.tbz2 | *.tar.zst | *.tar)
+            # Archive ownership and modes are discarded here and rebuilt below,
+            # so a 4755 member never becomes a root-setuid binary.
+            /usr/bin/tar --no-same-owner --no-same-permissions -xf "$archive_src" -C "$extract" || fail "appfolder-install could not extract the archive"
+            ;;
+        *.zip)
+            /usr/bin/unzip -q -o "$archive_src" -d "$extract" || fail "appfolder-install could not extract the archive"
+            ;;
+        *)
+            fail "appfolder-install unsupported archive format"
+            ;;
+    esac
+
+    # `tar -tf` escapes a control character in a member name as a backslash
+    # sequence (caught by valid_relpath above), but `unzip -Z1` prints it as a
+    # caret escape and Info-ZIP removes it while extracting, so the extracted
+    # tree looks clean too. The member names stored in the archive are the only
+    # place the real bytes survive, so they are decoded there and refused here.
+    # gem-debt: walks the directory records with python's `zipfile`, upgrade to
+    # `zipinfo -1` if it ever learns to emit the raw name bytes.
+    _member_check=0
+    case "$archive_src" in
+        *.zip)
+            /usr/bin/python3 - "$archive_src" <<'CONTROL_CHECK' || _member_check=$?
+import sys
+import zipfile
+
+try:
+    archive = zipfile.ZipFile(sys.argv[1])
+except zipfile.BadZipFile:
+    sys.exit(1)
+with archive:
+    names = [info.filename for info in archive.infolist()]
+if any(ord(c) < 0x20 or ord(c) == 0x7F for name in names for c in name):
+    sys.exit(3)
+CONTROL_CHECK
+            if [ "$_member_check" -eq 3 ]; then
+                fail "appfolder-install archive contains a member with control characters"
+            fi
+            [ "$_member_check" -eq 0 ] || fail "appfolder-install could not list the archive members"
+            ;;
+        *)
+            /usr/bin/tar -tf "$archive_src" > /dev/null || fail "appfolder-install could not list the archive members"
+            ;;
+    esac
+
+    # A tree under /opt never needs a device node, FIFO or socket. Dropping them
+    # here keeps `cp -a` from recreating one; the destination is checked again
+    # after the copy as defence in depth.
+    /usr/bin/find "$extract" ! -type f ! -type d ! -type l -delete || fail "appfolder-install could not drop special archive members"
+
+    /usr/bin/find "$extract" -type l -exec /usr/bin/readlink -m -- {} + 2>/dev/null | while IFS= read -r _target; do
+        under "$extract" "$_target" || printf '%s\n' "$_target"
+    done > "$work/escaped"
+    [ ! -s "$work/escaped" ] || fail "appfolder-install archive contains a symlink that escapes the extraction directory"
+
+    if [ -e "$dest_dir" ]; then
+        /usr/bin/rm -rf -- "$dest_dir" || fail "appfolder-install could not replace the destination"
+    fi
+    /usr/bin/mkdir -p -- "$dest_dir" || fail "appfolder-install cannot create the destination"
+    tab="$(printf '\t')"
+    # Hidden entries too; the archive's own symlinks are dropped afterwards
+    # because a tree under /opt never needs one and a link could reach outside.
+    /usr/bin/cp -a -- "$extract/." "$dest_dir/" || fail "appfolder-install could not populate the destination"
+    /usr/bin/find "$dest_dir" -type l -delete || fail "appfolder-install could not drop archive symlinks"
+    /usr/bin/find "$dest_dir" ! -type f ! -type d ! -type l -delete || fail "appfolder-install could not drop special files"
+    : > "$dest_dir/$APPFOLDER_MARKER" || fail "appfolder-install cannot write the ownership marker"
+
+    # Ownership and modes are rebuilt, never inherited: numeric chmod replaces
+    # every bit, so setuid/setgid never survives, and a zip that stores mode 0
+    # still yields an executable binary.
+    /usr/bin/chown -R root:root -- "$dest_dir" || fail "appfolder-install could not set destination ownership"
+    /usr/bin/find "$dest_dir" -type d -exec /usr/bin/chmod 755 {} + || fail "appfolder-install could not normalise directory modes"
+    /usr/bin/find "$dest_dir" -type f -exec /usr/bin/chmod 644 {} + || fail "appfolder-install could not normalise file modes"
+
+    # Only the selected binaries become executable. The link is created now,
+    # after the tree is populated, so a failed extraction leaves no dangling link.
+    while IFS="$tab" read -r rel link; do
+        [ -n "$rel" ] || continue
+        [ -f "$dest_dir/$rel" ] || fail "appfolder-install binary is not a regular file in the archive"
+        /usr/bin/chmod 755 -- "$dest_dir/$rel" || fail "appfolder-install could not make the binary executable"
+        /usr/bin/ln -sfn -- "$dest_dir/$rel" "$link" || fail "appfolder-install could not create the symlink"
+    done < "$pairs"
+
+    # Desktop entry: rebuilt from an allowlist instead of copying the caller's
+    # file, so a second Exec, a TryExec or a Desktop Action group can never be
+    # installed. Exec is regenerated with a quoted path. Type, Name and Terminal
+    # are required for the entry to work: each is preserved from the source when
+    # present and supplied here when absent, so the installed entry is valid.
+    exec_quoted="$(printf '%s' "$dest_dir/$primary_rel" | /usr/bin/sed -e 's/[\\"]/\\&/g')"
+    default_name="${primary_rel##*/}"
+    _have_type=""
+    _have_name=""
+    _have_terminal=""
+    {
+        printf '%s\n' "[Desktop Entry]"
+        printf 'Exec="%s" %%U\n' "$exec_quoted"
+        _group=""
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            # Expanded once, before the first `case`: `set -u` blanks the
+            # variable between the `read` and its first use, so `case` on the
+            # raw name would always see an empty string.
+            _now="$_line"
+            case "$_now" in
+                \[*\]) _group="$_now"; continue ;;
+            esac
+            [ "$_group" = "[Desktop Entry]" ] || continue
+            case "$_now" in
+                '' | '#'*) continue ;;
+            esac
+            _key="${_now%%=*}"
+            [ "$_key" != "$_now" ] || continue
+            case "$_key" in
+                Type | Name | GenericName | Comment | Icon | Categories | Keywords | MimeType | StartupNotify | StartupWMClass | Terminal | Path | NoDisplay) ;;
+                *) continue ;;
+            esac
+            case "$_key" in
+                Type) _have_type="1" ;;
+                Name) _have_name="1" ;;
+                Terminal) _have_terminal="1" ;;
+            esac
+            printf '%s\n' "$_now"
+        done < "$desktop_src"
+        # Defaults, in a fixed order, for the keys a minimal source omits.
+        [ -n "$_have_type" ] || printf '%s\n' "Type=Application"
+        [ -n "$_have_name" ] || printf 'Name=%s\n' "$default_name"
+        [ -n "$_have_terminal" ] || printf '%s\n' "Terminal=false"
+    } > "$work/desktop" || fail "appfolder-install could not rebuild the desktop entry"
+
+    # Copy to a sibling then rename, so the entry is never half-written.
+    /usr/bin/cp -f -- "$work/desktop" "$desktop_dest.autopacx-new" || fail "appfolder-install could not stage the desktop entry"
+    /usr/bin/chown root:root -- "$desktop_dest.autopacx-new" || fail "appfolder-install could not set desktop entry ownership"
+    /usr/bin/chmod 644 -- "$desktop_dest.autopacx-new" || fail "appfolder-install could not set desktop entry mode"
+    /usr/bin/mv -f -- "$desktop_dest.autopacx-new" "$desktop_dest" || fail "appfolder-install could not install the desktop entry"
+    ;;
+
+appfolder-remove)
+    [ "$#" -ge 1 ] || fail "appfolder-remove expects at least one path"
+    dest_dir="$(canon "$1")"
+    valid_appfolder_dest "$dest_dir" || fail "appfolder-remove destination must be exactly /opt/<name>"
+    shift
+    for _p in "$@"; do
+        _cp="$(canon "$_p")"
+        under_any "$_cp" $INSTALL_ROOTS || fail "appfolder-remove path is outside the allowed install directories"
+    done
+    # Nightly/conda plumbing must still fail cleanly when the staging dir is
+    # unavailable, so the scratch file goes to a temp dir when it is not needed.
+    staging_root="$(canon "$APP_DATA/staging")"
+    if [ -d "$staging_root" ]; then
+        work="$(/usr/bin/mktemp -d "$staging_root/appfolder-remove.XXXXXX")" || fail "appfolder-remove cannot create a temporary directory"
+        link_list="$work/links"
+    else
+        link_list="/dev/null"
+    fi
+    # The tree goes first, so its marker cannot be used to prove ownership of
+    # anything else; only then are the links that resolved into it removed.
+    if [ -e "$dest_dir" ]; then
+        [ -d "$dest_dir" ] || fail "appfolder-remove destination is not a directory"
+        _marker="$dest_dir/$APPFOLDER_MARKER"
+        # Marker before ownership: a foreign unmarked directory is reported as
+        # "not installed by autopacx" rather than as an ownership problem.
+        [ -f "$_marker" ] || fail "appfolder-remove refuses to delete a folder that was not installed by autopacx"
+        [ -O "$dest_dir" ] || fail "appfolder-remove destination is not owned by root"
+        [ -O "$_marker" ] || fail "appfolder-remove destination marker is not owned by root"
+    fi
+    # A symlink is ours only when it already resolves into this tree, so a stale
+    # /usr/bin/<name> that is somebody else's file stays put. The entry is kept
+    # verbatim; `canon` resolved only the ownership test above.
+    for _p in "$@"; do
+        if [ -L "$_p" ]; then
+            under "$dest_dir" "$(canon "$_p")" && printf '%s\n' "$_p" >> "$link_list"
+        elif [ -f "$_p" ]; then
+            case "$_p" in
+                *.desktop) printf '%s\n' "$_p" >> "$link_list" ;;
+                *) fail "appfolder-remove refuses to delete a file that is not a desktop entry" ;;
+            esac
+        elif [ -e "$_p" ]; then
+            fail "appfolder-remove refuses to delete a path that is not a file or a symlink"
+        fi
+    done
+    # Links go FIRST, while the tree still exists: a link is unlinked before its
+    # target disappears, so a link left out of the argv can never survive as a
+    # dangling entry that the next install of the same folder silently
+    # re-activates. The selection loop above already ran with the tree present,
+    # so ownership was proven before either deletion.
+    [ ! -s "$link_list" ] || while IFS= read -r _p; do /usr/bin/rm -f -- "$_p"; done < "$link_list"
+    [ ! -e "$dest_dir" ] || /usr/bin/rm -rf -- "$dest_dir" || fail "appfolder-remove could not delete the destination"
     ;;
 
 pacstall-install)
