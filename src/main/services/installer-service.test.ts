@@ -30,7 +30,7 @@ import {
   InstallFailure,
   isRetryableFetchError
 } from './installer-service'
-import { AUTOPACX_HELPER_PATH } from './privileged-helper'
+import { APP_FOLDER_MARKER, AUTOPACX_HELPER_PATH } from './privileged-helper'
 import type {
   DetachedProcess,
   DetachedSpawner,
@@ -545,6 +545,77 @@ describe('InstallerService.installPackage appFolder', () => {
 
     expect(result.launchCommand).toBe('/opt/renamed/bin/renamed')
     expect(result.linkPaths).toEqual(['/usr/bin/renamed'])
+  }, 20_000)
+})
+
+describe('InstallerService.installPackage appFolder managed destination', () => {
+  let service: InstallerService
+  let tmp: string
+  let optRoot: string
+  let recorded: string[][]
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-appfolder-managed-'))
+    optRoot = join(tmp, 'opt')
+    await mkdir(optRoot)
+    await mkdir(join(tmp, 'appdata'))
+    recorded = []
+    service = new InstallerService({
+      appSupportDirectory: async () => join(tmp, 'appdata'),
+      helperInstalled: async () => true,
+      // Stage `/opt` inside the temp tree so a pre-existing destination can be
+      // created without root; production keeps the real `/opt`.
+      appFolderRoot: optRoot
+    })
+    service.privilegedProcessRunner = async (executable, args) => {
+      recorded.push([executable, ...args])
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+  })
+
+  afterEach(async () => {
+    try {
+      await chmodRecursive(tmp, 0o755)
+      await rm(tmp, { recursive: true, force: true })
+    } catch {
+      // Best effort cleanup.
+    }
+  })
+
+  async function appFolderArchive(name: string, entries: readonly ArchiveEntry[]): Promise<string> {
+    return makeArchive(tmp, name, entries)
+  }
+
+  it('refuses a pre-existing destination that AutoPacX did not install, before any privileged call', async () => {
+    const tool = await makeElf(join(tmp, 'app-bin'))
+    const archive = await appFolderArchive('foreign.tar.gz', [
+      { path: 'bin/app', content: await readFile(tool), mode: 0o755 }
+    ])
+    await mkdir(join(optRoot, 'foreign'))
+
+    await expect(
+      service.installPackage(archive, InstallType.appFolder, { folderName: 'foreign' })
+    ).rejects.toBeInstanceOf(InstallFailure)
+
+    expect(recorded).toEqual([])
+    // The download is not consumed: nothing was extracted or installed.
+    expect(await exists(archive)).toBe(true)
+  }, 20_000)
+
+  it('allows a pre-existing destination carrying the AutoPacX ownership marker', async () => {
+    const tool = await makeElf(join(tmp, 'app-bin'))
+    const archive = await appFolderArchive('mine.tar.gz', [
+      { path: 'bin/app', content: await readFile(tool), mode: 0o755 }
+    ])
+    const destDir = join(optRoot, 'mine')
+    await mkdir(destDir)
+    await writeFile(join(destDir, APP_FOLDER_MARKER), '')
+
+    const result = await service.installPackage(archive, InstallType.appFolder, { folderName: 'mine' })
+
+    expect(result.launchCommand).toBe(`${destDir}/bin/app`)
+    expect(recorded).toHaveLength(1)
+    expect(recorded[0]?.slice(0, 3)).toEqual(['pkexec', HELPER, 'appfolder-install'])
   }, 20_000)
 })
 

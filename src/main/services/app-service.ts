@@ -60,14 +60,26 @@ function appFolderInstallOptions(
   // never receives a folder derived from a stale appFolder record.
   if (type !== InstallType.appFolder) return null
   const chosen = options.folderName
+  const explicitTarget = options.targetPath != null && options.targetPath.length > 0
   const stored = storedAppFolder(app)
-  // Neither the caller nor the record supplied a name: derive the same
-  // "auto-detected" default the renderer dialog would have, so the main process
-  // stays authoritative and the installer's last-resort throw is not reached.
-  const folderName =
-    chosen != null && chosen.length > 0
-      ? chosen
-      : (stored?.folderName ?? folderNameFromRepo(app.repoName, app.displayName))
+  // A caller-supplied name wins, then the record's own folder. Only when the
+  // caller supplied NEITHER a folder name NOR a target path may a name be
+  // derived from the repo: an explicit target is the user's chosen
+  // destination and must never be replaced by `/opt/<derived>`. An explicit
+  // `/opt/<name>` target is itself the folder root; any other target is a file
+  // path that `AppService.install` routes to the binary installer before this
+  // builder is reached.
+  let folderName: string | null
+  if (chosen != null && chosen.length > 0) {
+    folderName = chosen
+  } else if (stored != null) {
+    folderName = stored.folderName
+  } else if (explicitTarget) {
+    folderName = storedTargetFolder(options.targetPath ?? null)
+  } else {
+    folderName = folderNameFromRepo(app.repoName, app.displayName)
+  }
+  if (folderName == null) return null
   const explicit =
     options.selectedBinaries != null && options.selectedBinaries.length > 0
       ? [...options.selectedBinaries]
@@ -229,13 +241,27 @@ export class AppService {
       throw new Error(`No installable asset found for ${app.displayName}`)
     }
 
+    // An archive asset resolves to `appFolder`, but a user-chosen file target
+    // (e.g. `/usr/bin/skills`) cannot be honoured by an app-folder install,
+    // which only writes under `/opt`. Route that combination to the binary
+    // installer, which writes exactly `targetPath`, instead of silently
+    // re-homing the install to `/opt/<repo>`. A `/opt/<name>` folder root is a
+    // folder target, not a file, so it stays an appFolder install.
+    const explicitFolderName = options.folderName != null && options.folderName.length > 0
+    const routesArchiveToFileTarget =
+      type === InstallType.appFolder &&
+      !explicitFolderName &&
+      targetPath != null &&
+      storedTargetFolder(targetPath) == null
+    const installType = routesArchiveToFileTarget ? InstallType.binary : type
+
     const file = await installer.downloadFile(downloadUrl, packageName)
     // An appFolder install needs /opt/<name> on every run, and an update
     // re-runs install with no options, so the stored folder and primary binary
     // stand in for the original choice. Only an app-folder install carries
     // these, so the binary/deb call keeps its original two-field shape.
-    const appFolderOptions = appFolderInstallOptions(options, app, type)
-    const result = await installer.installPackage(file, type, {
+    const appFolderOptions = appFolderInstallOptions(options, app, installType)
+    const result = await installer.installPackage(file, installType, {
       targetPath,
       binaryName: options.binaryName ?? null,
       ...(appFolderOptions ?? {})
@@ -247,25 +273,28 @@ export class AppService {
     // too, and so is the exact list of links it created: an uninstall passes
     // those paths verbatim, because a non-primary link's name is derived from
     // the archive and cannot be re-derived from the record later.
-    const persistedFolder = appFolderOptions?.folderName ?? storedAppFolder(app)?.folderName
+    const persistedFolder =
+      installType === InstallType.appFolder
+        ? (appFolderOptions?.folderName ?? storedAppFolder(app)?.folderName ?? null)
+        : null
     const persistTargetPath =
-      type === InstallType.appFolder && persistedFolder != null
+      installType === InstallType.appFolder && persistedFolder != null
         ? `/opt/${persistedFolder}`
-        : type === InstallType.appFolder
+        : installType === InstallType.appFolder
           ? app.targetPath
           : targetPath
     const selectedBinaries =
-      type === InstallType.appFolder
+      installType === InstallType.appFolder
         ? [...(result.selectedBinaries ?? appFolderOptions?.selectedBinaries ?? [])].sort(
             compareStrings
           )
         : []
     const linkPaths =
-      type === InstallType.appFolder ? [...(result.linkPaths ?? [])] : []
+      installType === InstallType.appFolder ? [...(result.linkPaths ?? [])] : []
 
     const updated = app.copyWith({
       installedVersion: tagName,
-      installType: type,
+      installType,
       launchCommand: result.launchCommand,
       packageName: result.packageName,
       targetPath: persistTargetPath,

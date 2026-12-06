@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 PlebOne
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   chmod,
   mkdir,
@@ -257,13 +257,55 @@ describe('suggestInstallTargets', () => {
     expect(paths.filter((entry) => entry === localBin)).toHaveLength(1)
   }, 15_000)
 
-  it('includes the app-specific /opt/<name>/bin directory', async () => {
+  it('includes the app-specific /opt/<name>/bin directory because AutoPacX manages it', async () => {
     const targets = await suggestInstallTargets(app({ repoName: 'myrepo' }), {
       pathDirs: [join(tmp, 'bin')],
       home: join(tmp, 'home')
     })
 
-    expect(targets.map((target) => target.path)).toContain('/opt/myrepo/bin')
+    const entry = targets.find((target) => target.path === '/opt/myrepo/bin')
+    expect(entry).toBeDefined()
+    // It is offered because it is the app's own managed directory, not merely
+    // because it lives under `/opt`.
+    expect(entry?.isManaged).toBe(true)
+  }, 15_000)
+
+  it('omits a non-managed, non-writable /opt/<other>/bin candidate', async () => {
+    // A unique path under the real `/opt` that provably does not exist, so it is
+    // neither package-owned nor writable and stands in for an orphan tree such
+    // as the reported `/opt/skills-cli/bin`.
+    const orphan = `/opt/autopacx-orphan-${process.pid}-${Date.now()}/bin`
+    await expect(stat(orphan)).rejects.toThrow()
+
+    const targets = await suggestInstallTargets(app({ repoName: 'myrepo' }), {
+      pathDirs: [orphan],
+      home: join(tmp, 'home')
+    })
+
+    expect(targets.map((target) => target.path)).not.toContain(orphan)
+  }, 15_000)
+
+  it('keeps a package-owned directory and marks it managed', async () => {
+    const pkgBin = join(tmp, 'pkg-bin')
+    await mkdir(pkgBin)
+    // The real probe answers false for a temp dir; owning it by a package is
+    // exactly the "system-managed" case a temp tree cannot produce on its own.
+    const owned = vi
+      .spyOn(InstallLocationResolver, 'isDirOwnedByPackage')
+      .mockImplementation(async (candidate) => candidate === pkgBin)
+    try {
+      const targets = await suggestInstallTargets(app({ repoName: 'myrepo' }), {
+        pathDirs: [pkgBin],
+        home: join(tmp, 'home')
+      })
+
+      const entry = targets.find((target) => target.path === pkgBin)
+      expect(entry).toBeDefined()
+      expect(entry?.ownedByPackage).toBe(true)
+      expect(entry?.isManaged).toBe(true)
+    } finally {
+      owned.mockRestore()
+    }
   }, 15_000)
 
   it('offers no /opt/<name>/bin suggestion for an appFolder app', async () => {

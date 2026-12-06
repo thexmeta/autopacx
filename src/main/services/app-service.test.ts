@@ -447,11 +447,50 @@ describe('AppService.install', () => {
     expect(forwarded?.folderName).toBe('repo')
   })
 
-  it('derives a folder name when the stored install type is unset and the asset is an archive', async () => {
+  it('honors an explicit target path instead of deriving /opt/<repo> from the archive asset', async () => {
     // Reproduces the skills-cli failure: a "Not specified" app (installType
-    // null) whose release asset is an archive. The renderer collects no folder
-    // name, so the main process must resolve appFolder from the asset and
-    // derive the fallback itself instead of throwing in the installer.
+    // null) whose release asset is an archive, so identifyAssetType resolves
+    // appFolder. The user chose /usr/bin/skills in the binary dialog, which
+    // sends targetPath and no folderName. The chosen file target must not be
+    // silently replaced by a derived /opt/skills-cli folder.
+    const app = trackedApp({ installType: null, repoName: 'skills-cli', displayName: 'Skills CLI' })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'skills-cli.tar.gz',
+      downloadUrl: 'https://example.com/skills-cli.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/skills-cli.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/usr/bin/skills',
+      packageName: 'skills'
+    })
+
+    const updated = await h.service.install(app, {
+      targetPath: '/usr/bin/skills',
+      binaryName: 'skills'
+    })
+
+    // The archive is routed to the binary installer, which writes exactly the
+    // chosen target; no folder name is fabricated and nothing lands in /opt.
+    expect(h.installer.installPackage).toHaveBeenCalledWith(
+      '/tmp/skills-cli.tar.gz',
+      InstallType.binary,
+      expect.objectContaining({ targetPath: '/usr/bin/skills' })
+    )
+    const forwarded = vi.mocked(h.installer.installPackage).mock.calls[0]?.[2]
+    expect(forwarded?.folderName).toBeUndefined()
+    expect(updated.installType).toBe(InstallType.binary)
+    expect(updated.targetPath).toBe('/usr/bin/skills')
+    expect(updated.targetPath).not.toBe('/opt/skills-cli')
+    expect(h.getApps()[0]?.targetPath).toBe('/usr/bin/skills')
+  })
+
+  it('still derives a folder name when neither a folder name nor a target path is supplied', async () => {
+    // The auto-detect path for a "Not specified" app must survive the target
+    // guard: with no caller choice at all, the repo name is the only source.
     const app = trackedApp({ installType: null, repoName: 'skills-cli', displayName: 'Skills CLI' })
     const h = makeService({ apps: [app] })
     vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
@@ -474,7 +513,6 @@ describe('AppService.install', () => {
       InstallType.appFolder,
       expect.objectContaining({ folderName: 'skills-cli' })
     )
-    // installType was unset; the resolved type is persisted, as is /opt/<name>.
     expect(updated.installType).toBe(InstallType.appFolder)
     expect(updated.targetPath).toBe('/opt/skills-cli')
   })

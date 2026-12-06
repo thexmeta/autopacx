@@ -203,6 +203,45 @@ describe('InstallOptionsDialog', () => {
     })
   })
 
+  it('prefills the custom path from the stored target when no default setting is configured', async () => {
+    const getInstallTargets = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          path: '/home/u/.local/bin',
+          writable: true,
+          onPath: true,
+          ownedByPackage: false,
+          recommended: true
+        }
+      ],
+      defaultPath: '/home/u/.local/bin'
+    })
+    installMockApi({ getInstallTargets })
+    const onConfirm = vi.fn()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({ installType: 'binary', targetPath: '/usr/bin/myrepo' })}
+        busy={false}
+        onCancel={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+
+    await screen.findByRole('radio', { name: /\/home\/u\/\.local\/bin/ })
+    // The record's stored target wins even though the recommended candidate is
+    // a different directory and no global setting is configured.
+    await waitFor(() =>
+      expect(screen.getByLabelText('Custom path')).toHaveValue('/usr/bin/myrepo')
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+    expect(onConfirm).toHaveBeenCalledWith({
+      targetPath: '/usr/bin/myrepo',
+      binaryName: 'myrepo'
+    })
+  })
+
   it('shows a read-only destination for an AppImage and confirms without a target', () => {
     installMockApi()
     const onConfirm = vi.fn()

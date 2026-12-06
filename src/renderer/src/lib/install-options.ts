@@ -61,14 +61,41 @@ export function needsInstallTarget(type: string | null): boolean {
 }
 
 /**
- * Whether installing `type` has to open the install-options dialog first.
+ * Whether installing `app` has to open the install-options dialog first.
  *
- * A binary install asks for its destination; an appFolder install asks for the
- * folder name (and, for a multi-binary archive, which binaries to link). Every
- * other type installs without any input.
+ * A binary install asks for its destination unless the record already stores
+ * one (`targetPath`); an appFolder install asks for the folder name unless the
+ * record already stores its `/opt/<name>` folder. Every other type installs
+ * without any input. The backend reuses the stored target when no option is
+ * passed (`AppService.install`), so a stored target makes the prompt redundant.
  */
-export function needsInstallOptions(type: string | null): boolean {
-  return type === InstallType.binary || type === InstallType.appFolder
+export function needsInstallOptions(app: TrackedApp): boolean {
+  if (app.installType === InstallType.binary) {
+    return !hasStoredBinaryTarget(app.targetPath)
+  }
+  if (app.installType === InstallType.appFolder) {
+    return !isStoredAppFolderTarget(app.targetPath)
+  }
+  return false
+}
+
+/** Whether `targetPath` is a non-blank absolute file target a binary install can reuse. */
+function hasStoredBinaryTarget(targetPath: string | null): boolean {
+  const trimmed = targetPath?.trim() ?? ''
+  return trimmed.startsWith('/')
+}
+
+/**
+ * Whether `targetPath` is a stored appFolder root (`/opt/<name>`), the folder
+ * an appFolder install can reuse without asking. Mirrors the main process's
+ * `storedTargetFolder`: a deeper path like `/opt/app/bin/tool` is a file, not a
+ * folder root, so it does not suppress the prompt.
+ */
+function isStoredAppFolderTarget(targetPath: string | null): boolean {
+  const trimmed = targetPath?.trim() ?? ''
+  if (!trimmed.startsWith('/opt/')) return false
+  const rest = trimmed.slice('/opt/'.length)
+  return rest.length > 0 && !rest.includes('/') && !rest.includes('..')
 }
 
 /**

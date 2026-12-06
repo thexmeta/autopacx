@@ -14,7 +14,7 @@ import type { TrackedDebPackage } from '@core/models/tracked-deb-package'
 import { extractFetchCause } from './fetch-errors'
 import type { FetchCause } from './fetch-errors'
 import { InstallLocationResolver } from './install-location'
-import { AUTOPACX_HELPER_PATH, PACKAGE_NAME_PATTERN } from './privileged-helper'
+import { APP_FOLDER_MARKER, AUTOPACX_HELPER_PATH, PACKAGE_NAME_PATTERN } from './privileged-helper'
 import type { HelperVerb } from './privileged-helper'
 import { acquireProcessSlot, runProcess } from './process-runner'
 import type { ProcessResult } from './process-runner'
@@ -283,6 +283,11 @@ export interface InstallerServiceOptions {
   readonly privilegedHelperPath?: string
   /** Whether the helper is installed; injectable so tests need no root. */
   readonly helperInstalled?: () => Promise<boolean>
+  /**
+   * Parent directory for appFolder installs; `/opt` in production. Injectable so
+   * a test can stage a pre-existing destination tree without root.
+   */
+  readonly appFolderRoot?: string
 }
 
 /** Records the bytes of a file as they were downloaded, for a TOCTOU re-check. */
@@ -720,6 +725,9 @@ export class InstallerService {
   /** Whether the helper is installed; checked before any `pkexec` call. */
   helperInstalled: () => Promise<boolean>
 
+  /** Parent directory appFolder installs extract under; `/opt` in production. */
+  readonly appFolderRoot: string
+
   private readonly debugLog: DebugLog
   private readonly spawnDetached: DetachedSpawner
   private readonly launchExitGraceMs: number
@@ -746,6 +754,7 @@ export class InstallerService {
     this.downloadTimeoutMs = options.downloadTimeoutMs ?? DOWNLOAD_TIMEOUT_MS
     this.privilegedHelperPath = options.privilegedHelperPath ?? AUTOPACX_HELPER_PATH
     this.helperInstalled = options.helperInstalled ?? (() => fileExists(this.privilegedHelperPath))
+    this.appFolderRoot = options.appFolderRoot ?? '/opt'
   }
 
   private async log(
@@ -1149,6 +1158,15 @@ export class InstallerService {
     // Validation comes first: `folderName` becomes a segment of a root-owned
     // path, so nothing may be extracted or executed before it is known safe.
     const folderName = InstallerService.folderNameOrThrow(options.folderName)
+    const destDir = InstallerService.appFolderDestination(
+      options.targetPath,
+      folderName,
+      this.appFolderRoot
+    )
+    // An existing destination AutoPacX did not create must not be written into:
+    // doing so would clobber another vendor's tree or adopt an orphan. Refuse
+    // before extracting or asking for privileges.
+    await InstallerService.assertAppFolderDestinationManaged(destDir)
     // The downloaded artifact is re-verified before it is read or extracted, so
     // a file swapped on disk after download is never turned into a root install.
     await this.verifyDownloadUnchanged(filePath)
@@ -1171,7 +1189,6 @@ export class InstallerService {
       const primary = selected[0]
       if (primary === undefined) throw new InstallFailure('No executable binary found in archive')
 
-      const destDir = path.posix.join('/opt', folderName)
       const desktopDest = path.posix.join('/usr/share/applications', `${folderName}.desktop`)
       stagedDesktop = await this.stageDesktopEntry(tempDir, folderName, primary)
       const symlinkPairs = InstallerService.appFolderSymlinkPairs(folderName, selected)
@@ -1209,6 +1226,47 @@ export class InstallerService {
         }
       }
     }
+  }
+
+  /**
+   * The `/opt/<name>` directory an appFolder install extracts into.
+   *
+   * A caller-supplied folder name is authoritative and yields `/opt/<name>`.
+   * An explicit `/opt/<name>` target is accepted only when it names the same
+   * folder — a file target like `/usr/bin/tool` never reaches an appFolder
+   * install (`AppService.install` routes that combination to the binary
+   * installer) — so the default remains `/opt/<folderName>`.
+   */
+  private static appFolderDestination(
+    targetPath: string | null | undefined,
+    folderName: string,
+    root: string = '/opt'
+  ): string {
+    const dest = path.posix.join(root, folderName)
+    const target = targetPath?.trim() ?? ''
+    // An explicit destination is honoured only when it names this same folder.
+    if (target === dest) return target
+    return dest
+  }
+
+  /**
+   * Refuses an existing app-folder destination that AutoPacX does not own.
+   *
+   * A directory AutoPacX installed carries {@link APP_FOLDER_MARKER}; one a
+   * distro package ships is package-owned. Any other pre-existing directory is
+   * another vendor's (or an orphan left by an earlier `/opt` default), and
+   * writing into it would clobber it. Refusing here turns the helper's late,
+   * generic refusal into a typed failure before anything is extracted or run
+   * privileged.
+   */
+  private static async assertAppFolderDestinationManaged(destDir: string): Promise<void> {
+    if (!(await fileExists(destDir))) return
+    if (await fileExists(path.posix.join(destDir, APP_FOLDER_MARKER))) return
+    if (await InstallLocationResolver.isDirOwnedByPackage(destDir)) return
+    throw new InstallFailure(
+      `Refusing to install into ${destDir}: the directory already exists and was not ` +
+        'created by AutoPacX or installed by a system package. Remove it or choose another name.'
+    )
   }
 
   /** REQ-020: the folder name is user input that must be one safe path segment. */

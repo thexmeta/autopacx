@@ -54,15 +54,27 @@ describe('needsInstallTarget', () => {
 })
 
 describe('needsInstallOptions', () => {
-  it('asks for install options for a binary or appFolder install', () => {
-    expect(needsInstallOptions(InstallType.binary)).toBe(true)
-    expect(needsInstallOptions(InstallType.appFolder)).toBe(true)
+  it('asks for install options for a binary or appFolder install with no stored target', () => {
+    expect(needsInstallOptions(app({ installType: InstallType.binary }))).toBe(true)
+    expect(needsInstallOptions(app({ installType: InstallType.appFolder }))).toBe(true)
+  })
+
+  it('does not ask for a binary install whose target is already stored', () => {
+    expect(
+      needsInstallOptions(app({ installType: InstallType.binary, targetPath: '/usr/bin/myrepo' }))
+    ).toBe(false)
+  })
+
+  it('does not ask for an appFolder install that stores its /opt folder', () => {
+    expect(
+      needsInstallOptions(app({ installType: InstallType.appFolder, targetPath: '/opt/my-repo' }))
+    ).toBe(false)
   })
 
   it('installs package-managed and AppImage types without asking', () => {
-    expect(needsInstallOptions(InstallType.deb)).toBe(false)
-    expect(needsInstallOptions(InstallType.appImage)).toBe(false)
-    expect(needsInstallOptions(null)).toBe(false)
+    expect(needsInstallOptions(app({ installType: InstallType.deb }))).toBe(false)
+    expect(needsInstallOptions(app({ installType: InstallType.appImage }))).toBe(false)
+    expect(needsInstallOptions(app())).toBe(false)
   })
 })
 

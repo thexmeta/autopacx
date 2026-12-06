@@ -102,10 +102,10 @@ function TrackedAppRow({
   const installPath = installedPath(app)
 
   // A binary install needs a destination and an appFolder install needs its
-  // folder name (plus a binary pick); every other type installs to its own
-  // location, so it goes straight through.
+  // folder name (plus a binary pick) — unless the record already stores one,
+  // in which case the backend reuses it and nothing is asked.
   function requestInstall(): void {
-    if (needsInstallOptions(app.installType)) {
+    if (needsInstallOptions(app)) {
       setOptionsOpen(true)
     } else {
       installApp.mutate({ app })

@@ -65,9 +65,10 @@ export function AppDetailsDialog({
     if (app == null) return
     if (action === 'install') {
       // A binary install needs a destination and an appFolder install needs its
-      // folder name; every other type installs to its own location, so it goes
-      // straight through.
-      if (needsInstallOptions(app.installType)) {
+      // folder name — unless the record already stores one (the backend reuses
+      // it); every other type installs to its own location, so it goes straight
+      // through.
+      if (needsInstallOptions(app)) {
         setOptionsOpen(true)
       } else {
         await install()

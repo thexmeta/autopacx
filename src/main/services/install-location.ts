@@ -50,6 +50,13 @@ export interface InstallTargetSuggestion {
   readonly onPath: boolean
   /** Whether the directory belongs to an installed system package. */
   readonly ownedByPackage: boolean
+  /**
+   * Whether the directory is a legitimate install target: owned by a system
+   * package, or managed by AutoPacX itself (`~/.local/bin`, `/usr/local/bin`,
+   * the app's own `/opt/<name>/bin`). `suggestInstallTargets` always sets it;
+   * optional only so older fixtures that omit it still type-check.
+   */
+  readonly isManaged?: boolean
   /** Whether this is the top-ranked candidate the UI should pre-select. */
   readonly recommended: boolean
 }
@@ -248,23 +255,55 @@ export async function suggestInstallTargets(
   for (const dir of appSpecificDirs(app)) add(dir)
 
   const candidates: InstallTargetSuggestion[] = await Promise.all(
-    ordered.map(async (dir) => ({
-      path: dir,
-      writable: await InstallLocationResolver.isDirWritable(dir),
-      onPath: onPath.has(dir),
+    ordered.map(async (dir) => {
+      const writable = await InstallLocationResolver.isDirWritable(dir)
       // Only probe the (slow) package-manager lookup for directories that
       // actually exist; a missing directory cannot be package-owned.
-      ownedByPackage: (await isDirectory(dir))
+      const ownedByPackage = (await isDirectory(dir))
         ? await InstallLocationResolver.isDirOwnedByPackage(dir)
-        : false,
-      recommended: false
-    }))
+        : false
+      return {
+        path: dir,
+        writable,
+        onPath: onPath.has(dir),
+        ownedByPackage,
+        isManaged: ownedByPackage || isAutoPacxManagedDir(dir, app, homeDir),
+        recommended: false
+      }
+    })
   )
 
-  const recommendedPath = chooseRecommendedPath(candidates, homeDir)
-  return candidates.map((candidate) =>
+  // A `/opt/<other>/bin` we neither own nor can write is an orphan tree left by
+  // another vendor (e.g. `/opt/skills-cli/bin`); offering it would let an
+  // install write into a directory no one manages.
+  const offered = candidates.filter((candidate) => !isOrphanOptBin(candidate))
+
+  const recommendedPath = chooseRecommendedPath(offered, homeDir)
+  return offered.map((candidate) =>
     candidate.path === recommendedPath ? { ...candidate, recommended: true } : candidate
   )
+}
+
+/**
+ * Whether AutoPacX itself manages `dir`: the per-user `~/.local/bin`, the
+ * system-wide `/usr/local/bin`, and this app's own `/opt/<name>/bin`.
+ */
+function isAutoPacxManagedDir(dir: string, app: TrackedApp, home: string | undefined): boolean {
+  if (home !== undefined && home.length > 0) {
+    if (path.resolve(dir) === path.resolve(path.join(home, '.local', 'bin'))) return true
+  }
+  if (path.resolve(dir) === path.resolve('/usr/local/bin')) return true
+  return appSpecificDirs(app).some((appDir) => path.resolve(appDir) === path.resolve(dir))
+}
+
+/**
+ * A `/opt/<name>/bin` candidate that is neither package-owned nor AutoPacX-managed
+ * and that this user cannot write. It is not a valid install target.
+ */
+function isOrphanOptBin(candidate: InstallTargetSuggestion): boolean {
+  if (candidate.isManaged || candidate.writable) return false
+  const segments = path.relative('/opt', candidate.path).split(path.sep)
+  return segments.length === 2 && segments[1] === 'bin' && segments[0].length > 0
 }
 
 /**

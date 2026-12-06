@@ -170,15 +170,21 @@ export function InstallOptionsDialog({
   // The directory to install into: the user's pick, else the resolved default.
   const selectedDir = chosen ?? defaultDirAbsolute
 
-  // Prefill the target field with the configured default installation path once
-  // settings/targets have loaded, so the dialog opens with it already filled in.
-  // Only when a default directory is configured — otherwise the existing
-  // "let the installer decide" behaviour (a null target) is preserved.
+  // Prefill the target field once. The record's stored target wins over the
+  // configured default, so an app whose location is already set opens showing
+  // it; the configured default only fills in when no target is stored. With
+  // neither, the existing "let the installer decide" (a null target) is kept.
   // Derived during render (the `prefilled` guard makes it a one-time adjustment)
   // so the state update does not cascade from an effect.
-  if (!prefilled && configuredDir.length > 0 && defaultTargetPath.length > 0) {
-    setPrefilled(true)
-    setCustomPath(defaultTargetPath)
+  if (!prefilled) {
+    const storedTarget = app.targetPath?.trim() ?? ''
+    if (storedTarget.length > 0) {
+      setPrefilled(true)
+      setCustomPath(storedTarget)
+    } else if (configuredDir.length > 0 && defaultTargetPath.length > 0) {
+      setPrefilled(true)
+      setCustomPath(defaultTargetPath)
+    }
   }
   // `InstallOptions.targetPath` must ALWAYS be a full file path, never a bare
   // directory; a custom path is already complete and is used verbatim.
