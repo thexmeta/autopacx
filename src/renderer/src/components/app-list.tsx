@@ -441,7 +441,14 @@ export function AppList(): JSX.Element {
               onOpenDetails={() => (multiSelect ? toggleSelected(app) : setDetailsApp(app))}
               onEdit={() => setEditApp(app)}
               onDelete={() => {
-                if (app.id != null) deleteApp.mutate(app.id)
+                // A row that hydrated without a numeric id was never persisted,
+                // so the repository has nothing to delete; report the domain
+                // error locally instead of calling IPC with a bad id.
+                if (app.id == null) {
+                  notify({ tone: 'error', message: 'App with id null not found in database' })
+                  return
+                }
+                deleteApp.mutate(app.id)
               }}
             />
           ))}

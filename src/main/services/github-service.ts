@@ -190,6 +190,12 @@ export class GitHubRateLimitError extends Error {
       readonly resource?: string
       /** Path of the URL that failed, e.g. `/repos/o/r/releases`. */
       readonly path?: string
+      /**
+       * Auth state the failing request spent: `auth` (a token was sent) or
+       * `anon`. Folded into the message so the UI can tell the user whether
+       * configuring a token would raise the limit.
+       */
+      readonly authState?: 'auth' | 'anon'
     }
   ) {
     // The reset/retry hints are folded into the message because Electron's
@@ -199,6 +205,9 @@ export class GitHubRateLimitError extends Error {
     const hints = [`status ${status}`]
     if (limits.reset != null) hints.push(`reset ${limits.reset}`)
     if (limits.retryAfter != null) hints.push(`retry-after ${limits.retryAfter}`)
+    if (limits.authState != null) {
+      hints.push(limits.authState === 'auth' ? 'authenticated' : 'anonymous')
+    }
     const target = limits.path != null && limits.path.length > 0 ? ` for ${limits.path}` : ''
     super(`GitHub ${resource} rate limit exceeded${target} (${hints.join(', ')})`)
     this.name = 'GitHubRateLimitError'
@@ -259,6 +268,27 @@ function seedBudget(authState: AuthState, resource: RateLimitResource): number {
 /** Maps `x-ratelimit-resource` to a tracked bucket; absent/unknown -> `core`. */
 function resourceFromHeader(headers: Readonly<Record<string, string>>): RateLimitResource {
   return headers['x-ratelimit-resource']?.trim().toLowerCase() === 'search' ? 'search' : 'core'
+}
+
+/**
+ * True when GitHub rejected the request's credentials: a `401` always means the
+ * bearer token is invalid/expired, and a `403` does too when its body is the
+ * `{"message":"Bad credentials"}` payload. A `403` that instead reports a rate
+ * limit is NOT a credential failure, so it keeps its existing backoff path.
+ */
+function isBadCredentialsResponse(response: HttpResponse): boolean {
+  if (response.status === 401) return true
+  if (response.status !== 403) return false
+  try {
+    const parsed: unknown = JSON.parse(response.body)
+    return (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      (parsed as Record<string, unknown>)['message'] === 'Bad credentials'
+    )
+  } catch {
+    return false
+  }
 }
 
 /** The path of a URL for error messages, so the message names what failed. */
@@ -380,6 +410,14 @@ export class GitHubService {
   private readonly inFlight = new Map<string, Promise<HttpResponse>>()
 
   /**
+   * Tokens GitHub has rejected with 401/bad-credentials during this process.
+   * A rejected token is never sent again: {@link resolveToken} treats it as
+   * absent, so every later request spends the anon budget instead of a 5000/h
+   * auth budget the server would refuse anyway. Keyed by value, never logged.
+   */
+  private readonly invalidTokens = new Set<string>()
+
+  /**
    * Tracked budgets per auth state and per rate-limit resource. `search` and
    * `core` are independent GitHub buckets: a search response must never move
    * the core counter, or a releases request is gated on 10/min numbers.
@@ -408,6 +446,13 @@ export class GitHubService {
   private searchTail: Promise<void> = Promise.resolve()
   private lastSearchAt = 0
 
+  /**
+   * N=1 FIFO mutex over the core budget-check + transport critical section, so
+   * at most one core request is in flight at a time and a queued call sees the
+   * budget a previous call already reserved. Mirrors {@link searchTail}.
+   */
+  private coreTail: Promise<void> = Promise.resolve()
+
   constructor(options: GitHubServiceOptions = {}) {
     this.http = options.httpClient ?? createNodeHttpClient()
     this.userAgent = options.userAgent ?? DEFAULT_USER_AGENT
@@ -424,6 +469,30 @@ export class GitHubService {
     this.backoffMaxMs = options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS
     this.rateLimitWaitCapMs = options.rateLimitWaitCapMs ?? DEFAULT_RATE_LIMIT_WAIT_CAP_MS
     this.searchMinIntervalMs = options.searchMinIntervalMs ?? null
+  }
+
+  /**
+   * Maps a non-200 response returned by {@link fetchCached} to the error a
+   * public getter surfaces. A 403/429 becomes the typed
+   * {@link GitHubRateLimitError} (carrying the reset/auth hints) instead of a
+   * generic load failure, so the UI can read when to retry and whether the
+   * request was authenticated. Any other status keeps the getter's generic
+   * message. Normally {@link load} already throws the typed error before a
+   * rate-limit response can be returned, so this is the belt-and-suspenders
+   * path for any future response that slips through.
+   */
+  private nonOkError(prefix: string, response: HttpResponse): Error {
+    if (response.status === 403 || response.status === 429) {
+      return new GitHubRateLimitError(response.status, {
+        retryAfter: integerHeader(response.headers, 'retry-after'),
+        reset: integerHeader(response.headers, 'x-ratelimit-reset'),
+        remaining: integerHeader(response.headers, 'x-ratelimit-remaining'),
+        resource: resourceFromHeader(response.headers),
+        path: urlPath(response.url),
+        authState: this.lastUsedState
+      })
+    }
+    return new Error(`${prefix}: ${response.status}`)
   }
 
   /**
@@ -458,7 +527,7 @@ export class GitHubService {
         )
       }
     }
-    throw new Error(`Failed to load releases: ${response.status}`)
+    throw this.nonOkError('Failed to load releases', response)
   }
 
   /**
@@ -486,7 +555,7 @@ export class GitHubService {
         )
       }
     }
-    throw new Error(`Failed to load repository: ${response.status}`)
+    throw this.nonOkError('Failed to load repository', response)
   }
 
   /**
@@ -519,7 +588,7 @@ export class GitHubService {
     const response = await this.fetchCached(url, { search: true })
 
     if (response.status !== 200) {
-      throw new Error(`Failed to search repositories: ${response.status}`)
+      throw this.nonOkError('Failed to search repositories', response)
     }
 
     try {
@@ -690,11 +759,12 @@ export class GitHubService {
     return headers
   }
 
-  /** The configured GitHub token, or `null` when unset/blank. */
+  /** The configured GitHub token, or `null` when unset/blank or already rejected. */
   private async resolveToken(): Promise<string | null> {
     const settings = await this.getSettings()
     const token = settings['github_token']
-    return typeof token === 'string' && token.length > 0 ? token : null
+    if (typeof token !== 'string' || token.length === 0) return null
+    return this.invalidTokens.has(token) ? null : token
   }
 
   /** The effective `per_page` count, mirroring `int.tryParse(...) ?? 100`. */
@@ -744,7 +814,8 @@ export class GitHubService {
     if (options.search) await this.awaitSearchSlot()
 
     const token = await this.resolveToken()
-    const stateKey: AuthState = token === null ? 'anon' : 'auth'
+    let stateKey: AuthState = token === null ? 'anon' : 'auth'
+    let activeToken = token
     this.lastUsedState = stateKey
     const stale = this.cache.peek(url)
     // The bucket this request spends from: search has its own strict bucket,
@@ -753,27 +824,36 @@ export class GitHubService {
 
     let attempt = 0
     for (;;) {
-      await this.awaitBudget(stateKey, initialResource, url)
-
-      const headers = await this.buildHeaders(token)
-      if (stale?.etag != null) {
-        headers['If-None-Match'] = stale.etag
-      } else if (stale?.lastModified != null) {
-        headers['If-Modified-Since'] = stale.lastModified
-      }
-
-      const response = await this.transport(url, headers)
-      this.trackLimits(response, stateKey)
+      const response = await this.send(url, options, activeToken, stateKey, stale, initialResource)
       // GitHub names the bucket a response was charged to; the 403 path and the
-      // spend below must use it rather than the request's own kind.
+      // 304 accounting must use it rather than the request's own kind.
       const chargedResource = resourceFromHeader(response.headers)
       this.lastChargedResource = chargedResource
 
+      // An invalid/expired token must not be treated as the authenticated
+      // 5000/h budget. Mark it rejected for the rest of the process, then retry
+      // this request once with no Authorization against the anon budget. The
+      // token is nulled below so the downgrade happens at most once per request
+      // and never loops; a rejected anon request falls through to the normal
+      // status handling (typed GitHubRateLimitError for 403/429, generic else).
+      if (activeToken !== null && isBadCredentialsResponse(response)) {
+        this.invalidTokens.add(activeToken)
+        activeToken = null
+        stateKey = 'anon'
+        this.lastUsedState = stateKey
+        void this.debugLog(
+          'GitHubService',
+          `GitHub rejected the configured token; retrying unauthenticated for ${url}`
+        )
+        continue
+      }
+
       if (response.status === 304 && stale != null) {
-        // A 304 costs a budget slot only when unauthenticated (research
-        // `conditional_requests`). The remaining value is read back from the
-        // tracked budget so tests can observe the difference.
-        if (token === null) this.spend(stateKey, chargedResource)
+        // A 304 costs an extra budget slot only when unauthenticated (research
+        // `conditional_requests`); the request's own slot was already reserved
+        // before it was sent. The remaining value is read back from the tracked
+        // budget so tests can observe the difference.
+        if (activeToken === null) this.spend(stateKey, chargedResource)
         else this.debugLog('GitHubService', `Conditional 304 saved quota for ${url}`)
         const refreshed: CachedResponse = { ...stale, storedAt: Date.now() }
         this.cache.set(url, refreshed)
@@ -781,7 +861,8 @@ export class GitHubService {
       }
 
       if (response.status === 200) {
-        this.spend(stateKey, chargedResource)
+        // The slot was reserved before send; a response that reports
+        // `x-ratelimit-remaining` already corrected the budget in trackLimits.
         this.cache.set(url, {
           body: response.body,
           etag: response.headers['etag'] ?? null,
@@ -798,7 +879,8 @@ export class GitHubService {
             reset: integerHeader(response.headers, 'x-ratelimit-reset'),
             remaining: integerHeader(response.headers, 'x-ratelimit-remaining'),
             resource: chargedResource,
-            path: urlPath(url)
+            path: urlPath(url),
+            authState: stateKey
           })
         }
         const wait = this.backoffDelay(response, attempt)
@@ -814,6 +896,62 @@ export class GitHubService {
       // Any other status is returned as-is; callers map it to their own error.
       return response
     }
+  }
+
+  /**
+   * The budget-check + decrement-before-send + transport critical section.
+   *
+   * Core requests run through {@link withCoreSlot}, so at most one is in flight
+   * and each queued call observes the slot a previous call already reserved.
+   * Without this, N concurrent distinct-URL calls could all pass `remaining > 0`
+   * before any decrement and overshoot the budget. Search keeps its own cadence
+   * gate ({@link awaitSearchSlot}) and is not serialised here.
+   *
+   * The budget is decremented *before* the request leaves: a response that
+   * carries `x-ratelimit-remaining` then overwrites the estimate in
+   * {@link trackLimits}, so GitHub stays authoritative while the reservation
+   * still prevents concurrent overshoot.
+   */
+  private async send(
+    url: string,
+    options: { readonly search: boolean },
+    token: string | null,
+    stateKey: AuthState,
+    stale: CachedResponse | null,
+    resource: RateLimitResource
+  ): Promise<HttpResponse> {
+    const critical = async (): Promise<HttpResponse> => {
+      await this.awaitBudget(stateKey, resource, url)
+      // Decrement before send, while holding the slot.
+      this.spend(stateKey, resource)
+
+      const headers = await this.buildHeaders(token)
+      if (stale?.etag != null) {
+        headers['If-None-Match'] = stale.etag
+      } else if (stale?.lastModified != null) {
+        headers['If-Modified-Since'] = stale.lastModified
+      }
+
+      const response = await this.transport(url, headers)
+      this.trackLimits(response, stateKey)
+      return response
+    }
+    return options.search ? critical() : this.withCoreSlot(critical)
+  }
+
+  /**
+   * FIFO mutex: runs `task` only after the previous core task has settled
+   * (success or failure), so core requests are issued one at a time in arrival
+   * order. The tail advances even on rejection, so one failure cannot wedge the
+   * queue for every later core request.
+   */
+  private withCoreSlot<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.coreTail.then(() => task())
+    this.coreTail = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
   }
 
   /** Issues a GET with an `AbortController`-enforced timeout (no retry). */
@@ -888,7 +1026,8 @@ export class GitHubService {
       reset: b.reset,
       remaining: 0,
       resource,
-      path: urlPath(url)
+      path: urlPath(url),
+      authState: stateKey
     })
   }
 

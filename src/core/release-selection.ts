@@ -12,7 +12,14 @@
  * a parameter, so the module stays framework-free and provider-neutral.
  */
 
-import { matchesArchitecture, matchesGlobPattern } from './glob-pattern'
+import {
+  GLOB_ARCH_PROBES,
+  denotedArchitectureFamilies,
+  globDenotesArchitecture,
+  globNamesAny,
+  matchesArchitecture,
+  matchesGlobPattern
+} from './glob-pattern'
 import type { GithubAssetOption } from './github/asset-options'
 import type { InstallType } from './models/install-type'
 import type { Release, ReleaseAsset } from './models/release'
@@ -66,15 +73,6 @@ export interface ReleasePackageSelection {
 }
 
 /**
- * One probe per architecture family `matchesArchitecture` distinguishes, used
- * by the glob-arch leniency in {@link filterAssets} to decide whether a glob
- * pattern denotes an architecture. Probing the canonical name is enough: the
- * alias map (amd64~x86_64~x64, arm64~aarch64, …) resolves every spelling to
- * its family.
- */
-const GLOB_ARCH_PROBES = ['amd64', 'arm64', 'arm', 'i386'] as const
-
-/**
  * Substring aliases that spell each probed architecture, folded into the
  * pattern's denoted token by {@link normalizeArchTokens}. A glob that names the
  * canonical family (e.g. `*amd64*`) must also keep aliased spellings
@@ -111,8 +109,10 @@ const GLOB_ARCH_ALIASES: Record<string, readonly string[]> = {
  * `*<arch>*` combo (see {@link matchesGlobArchLeniency}): a literal glob can
  * never match a token-less bare binary, nor an aliased token (`*amd64*`
  * against `x86_64`), so those survivors are resolved through the alias-aware
- * arch map instead. Any other glob mismatch still drops the asset, and the arch
- * gate below stays authoritative for every non-app-matched asset.
+ * arch map instead. A glob that names the app itself (`taskwire`) is rescued the
+ * same way so it stops dropping the app's own assets, while any other glob
+ * mismatch still drops the asset; the arch gate below stays authoritative for
+ * every non-app-matched asset.
  */
 export function filterAssets(
   release: Release,
@@ -258,11 +258,16 @@ export function installableAssets(
 
 /**
  * True when `filename` survives `pattern` even though the literal glob
- * mismatches. Only a glob denoting an architecture (alias-aware, e.g.
- * `*amd64*` denoting amd64~x86_64) qualifies: such a glob keeps assets
- * matching that arch, plus app-matched binaries, which are arch-agnostic bare
- * executables. A non-arch glob (`*.deb`, `*linux*`, …) denotes nothing, so its
- * mismatches stay final and unrelated files stay filtered.
+ * mismatches. Two narrow rescues qualify, and every other mismatch is final:
+ *
+ * - The glob denotes an architecture (alias-aware, e.g. `*amd64*` denoting
+ *   amd64~x86_64): it keeps assets matching that arch, plus app-matched
+ *   binaries, which are arch-agnostic bare executables.
+ * - The glob names the app itself ({@link matchesAppNameGlobLeniency}), e.g. a
+ *   stored `taskwire` filter.
+ *
+ * A non-arch, non-app-name glob (`*.deb`, `*linux*`, …) denotes nothing, so
+ * its mismatches stay final and unrelated files stay filtered.
  */
 function matchesGlobArchLeniency(
   filename: string,
@@ -270,10 +275,66 @@ function matchesGlobArchLeniency(
   app: TrackedApp | null,
   classify: AssetClassifier
 ): boolean {
-  const denoted = GLOB_ARCH_PROBES.filter((arch) => matchesArchitecture(pattern, arch))
-  if (denoted.length === 0) return false
-  if (matchesGlobPattern(normalizeArchTokens(filename, denoted), pattern)) return true
+  if (!globDenotesArchitecture(pattern)) {
+    return matchesAppNameGlobLeniency(filename, pattern, app, classify)
+  }
+  if (matchesGlobPattern(normalizeArchTokens(filename, pattern), pattern)) return true
   return isAppMatchedBinary(filename, app, classify)
+}
+
+/**
+ * True when `filename` survives `pattern` because the pattern names the app
+ * itself. A stored app-name glob (`taskwire`) documents "this app's files",
+ * not a file format or architecture, so its literal mismatch must not drop the
+ * app's own assets: the bare executable (recognised only through the app
+ * context) and an installable asset whose name still carries the pattern's
+ * literal text (`Taskwire-x86_64.AppImage`) both survive.
+ *
+ * Gated on the pattern naming one of the app's identity values
+ * (repoName/displayName/packageName/launchCommand basename), the same set
+ * `InstallerService` uses for its executable-name signal, so a non-app-name
+ * glob (`*.deb`) keeps its mismatch final. The rescued asset must also be
+ * installable, so metadata companions (`taskwire.sha256`) stay filtered.
+ *
+ * The arch-alias normalization of {@link matchesGlobArchLeniency} does not
+ * apply here: this branch runs only for globs denoting no architecture, and
+ * the arch decoration of a name (`-x86_64`) never changes whether the name
+ * carries the app's.
+ */
+function matchesAppNameGlobLeniency(
+  filename: string,
+  pattern: string,
+  app: TrackedApp | null,
+  classify: AssetClassifier
+): boolean {
+  if (app == null) return false
+  if (!globNamesAny(pattern, appIdentityNames(app))) return false
+  if (isAppMatchedBinary(filename, app, classify)) return true
+  if (classify(filename, app) === null) return false
+  return globNamesAny(pattern, [filename])
+}
+
+/**
+ * The app identity strings an app-name glob is compared against: the repo and
+ * display names plus the basenames of the package name and launch command.
+ * Mirrors `InstallerService.expectedExecutableNames`.
+ */
+function appIdentityNames(app: TrackedApp): string[] {
+  const names = [app.repoName, app.displayName]
+  if (app.packageName != null && app.packageName.length > 0) {
+    names.push(basenameOf(app.packageName))
+  }
+  const launch = app.launchCommand
+  if (launch != null) {
+    const command = launch.trim().split(/\s+/)[0]
+    if (command.length > 0) names.push(basenameOf(command))
+  }
+  return names
+}
+
+/** The last path segment of [value], for both POSIX and Windows separators. */
+function basenameOf(value: string): string {
+  return value.split(/[\\/]/).pop() ?? value
 }
 
 /**
@@ -289,7 +350,8 @@ function matchesGlobArchLeniency(
  * keeps `*amd64*` matching `Taskwire-x86_64.AppImage`/`prock.x86_64` while
  * dropping `*.minisig`, `*.sha256` and `linux_musl_amd64` companions.
  */
-function normalizeArchTokens(filename: string, denoted: readonly string[]): string {
+function normalizeArchTokens(filename: string, pattern: string): string {
+  const denoted = denotedArchitectureFamilies(pattern)
   let out = filename
 
   // Fold the denoted family's own aliases first so an `x86_64` token becomes

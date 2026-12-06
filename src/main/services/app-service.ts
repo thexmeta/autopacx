@@ -46,20 +46,28 @@ export const RECONCILE_CONCURRENCY = 4
  */
 function appFolderInstallOptions(
   options: InstallOptions,
-  app: TrackedApp
+  app: TrackedApp,
+  type: string | null
 ): {
   folderName: string
   selectedBinaries: string[]
   selectionFromRecord: boolean
 } | null {
-  // A non-appFolder install (e.g. a deb whose stored path still starts with
-  // /opt/) must keep its original two-field installer call — and must not be
-  // handed a folder derived from a stale appFolder record.
-  if (app.installType !== InstallType.appFolder) return null
+  // Gate on the type RESOLVED from the downloaded asset, not the stored record:
+  // a "Not specified" app whose asset is an archive is an appFolder install even
+  // though it never collected a folder name (the renderer only sees the stored
+  // type). A non-appFolder install still keeps its original two-field call and
+  // never receives a folder derived from a stale appFolder record.
+  if (type !== InstallType.appFolder) return null
   const chosen = options.folderName
   const stored = storedAppFolder(app)
-  const folderName = chosen != null && chosen.length > 0 ? chosen : (stored?.folderName ?? null)
-  if (folderName === null) return null
+  // Neither the caller nor the record supplied a name: derive the same
+  // "auto-detected" default the renderer dialog would have, so the main process
+  // stays authoritative and the installer's last-resort throw is not reached.
+  const folderName =
+    chosen != null && chosen.length > 0
+      ? chosen
+      : (stored?.folderName ?? folderNameFromRepo(app.repoName, app.displayName))
   const explicit =
     options.selectedBinaries != null && options.selectedBinaries.length > 0
       ? [...options.selectedBinaries]
@@ -107,6 +115,20 @@ function storedTargetFolder(targetPath: string | null): string | null {
   if (!trimmed.startsWith('/opt/')) return null
   const rest = trimmed.slice('/opt/'.length)
   return rest.length > 0 && !rest.includes('/') ? rest : null
+}
+
+/**
+ * The folder name an appFolder install starts with when nothing was collected:
+ * the repo name, else the display name, lower-cased with every character
+ * outside `[a-z0-9+._-]` replaced by `-`. A result the `/opt` grammar still
+ * refuses (e.g. a leading `-`, or `..`) falls back to `app`. Mirrors the
+ * renderer's `folderNameFromRepo`; the main process is the authority.
+ */
+function folderNameFromRepo(repoName: string, displayName: string): string {
+  const source = (repoName.trim().length > 0 ? repoName : displayName).trim()
+  const sanitized = source.toLowerCase().replace(/[^a-z0-9+._-]/g, '-')
+  const valid = PACKAGE_NAME_PATTERN.test(sanitized) && !sanitized.includes('..')
+  return valid ? sanitized : 'app'
 }
 
 /** Locale-independent string ordering: the installer's selection is sorted this way. */
@@ -212,7 +234,7 @@ export class AppService {
     // re-runs install with no options, so the stored folder and primary binary
     // stand in for the original choice. Only an app-folder install carries
     // these, so the binary/deb call keeps its original two-field shape.
-    const appFolderOptions = appFolderInstallOptions(options, app)
+    const appFolderOptions = appFolderInstallOptions(options, app, type)
     const result = await installer.installPackage(file, type, {
       targetPath,
       binaryName: options.binaryName ?? null,

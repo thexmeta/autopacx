@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
+import { globDenotesArchitecture } from '@core/index'
 import { TrackedApp } from '@core/models/tracked-app'
 import { EditAppDialog } from './edit-app-dialog'
 import { installMockApi, renderWithProviders } from '@renderer/src/test-utils'
@@ -290,6 +291,68 @@ describe('EditAppDialog', () => {
         expect.objectContaining({ assetFilterPattern: '*.deb' })
       )
     )
+  })
+
+  it('clears a stored non-arch asset filter pattern that has no architectures', () => {
+    installMockApi({})
+
+    renderWithProviders(
+      <EditAppDialog
+        open
+        app={trackedApp({ assetFilterPattern: 'taskwire', architectures: [] })}
+        onClose={() => {}}
+      />
+    )
+
+    expect(screen.getByLabelText('Asset filter pattern')).toHaveValue('')
+  })
+
+  it('keeps a stored architecture glob as the asset filter pattern', () => {
+    installMockApi({})
+
+    renderWithProviders(
+      <EditAppDialog
+        open
+        app={trackedApp({ assetFilterPattern: '*amd64*', architectures: [] })}
+        onClose={() => {}}
+      />
+    )
+
+    expect(screen.getByLabelText('Asset filter pattern')).toHaveValue('*amd64*')
+  })
+
+  it('agrees with globDenotesArchitecture on x86_64 and armhf alias globs', () => {
+    installMockApi({})
+
+    for (const pattern of ['*x86_64*', '*armhf*']) {
+      // The predicate must recognise the alias spelling...
+      expect(globDenotesArchitecture(pattern)).toBe(true)
+
+      // ...and the seed must keep exactly the globs the predicate denotes.
+      const view = renderWithProviders(
+        <EditAppDialog
+          open
+          app={trackedApp({ assetFilterPattern: pattern, architectures: [] })}
+          onClose={() => {}}
+        />
+      )
+      expect(screen.getByLabelText('Asset filter pattern')).toHaveValue(pattern)
+      view.unmount()
+    }
+  })
+
+  it('keeps a stored non-arch glob when architectures are selected', () => {
+    installMockApi({})
+
+    renderWithProviders(
+      <EditAppDialog
+        open
+        app={trackedApp({ assetFilterPattern: '*deb', architectures: ['amd64'] })}
+        onClose={() => {}}
+      />
+    )
+
+    expect(screen.getByLabelText('Asset filter pattern')).toHaveValue('*deb')
   })
 
   it('shows the install-location picker for a binary install', async () => {

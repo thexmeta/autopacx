@@ -6,6 +6,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   findMatchingArchitectures,
+  globDenotesArchitecture,
+  globNamesAny,
   isForeignOsAsset,
   matchesArchitecture,
   matchesGlobPattern
@@ -121,6 +123,45 @@ describe('matchesGlobPattern', () => {
   })
 })
 
+describe('globNamesAny', () => {
+  it('matches a pattern whose literal text names an identity value', () => {
+    expect(globNamesAny('taskwire', ['Taskwire'])).toBe(true)
+    expect(globNamesAny('Taskwire', ['taskwire'])).toBe(true)
+    // Glob metacharacters are stripped before the comparison.
+    expect(globNamesAny('taskwire*', ['Taskwire'])).toBe(true)
+    expect(globNamesAny('*taskwire*', ['Taskwire'])).toBe(true)
+    // `?` is stripped like `*`, leaving the literal `wire`, which is not a
+    // whole-token prefix of `taskwire`, so it no longer matches.
+    expect(globNamesAny('wire?', ['taskwire'])).toBe(false)
+  })
+
+  it('matches only when the literal is a whole-token prefix of an identity value', () => {
+    // A literal that starts the name and ends on a token boundary is kept.
+    expect(globNamesAny('taskwire', ['Taskwire-x86_64.AppImage'])).toBe(true)
+    // No token boundary after the literal, so a mid-token prefix is rejected.
+    expect(globNamesAny('task', ['taskwire'])).toBe(false)
+    // The literal occurs mid-name, not as the leading token.
+    expect(globNamesAny('wire', ['taskwire'])).toBe(false)
+    // The literal is only a suffix companion, not the leading token.
+    expect(globNamesAny('taskwire', ['my-taskwire-cli'])).toBe(false)
+  })
+
+  it('checks every comma-separated alternative', () => {
+    expect(globNamesAny('*.deb, taskwire', ['Taskwire'])).toBe(true)
+    expect(globNamesAny('*.deb, *.rpm', ['Taskwire'])).toBe(false)
+  })
+
+  it('rejects a pattern naming nothing of the identity', () => {
+    expect(globNamesAny('*.deb', ['taskwire'])).toBe(false)
+    expect(globNamesAny('other', ['taskwire'])).toBe(false)
+    // A bare wildcard names no literal text, so it must never qualify.
+    expect(globNamesAny('*', ['taskwire'])).toBe(false)
+    expect(globNamesAny('', ['taskwire'])).toBe(false)
+    expect(globNamesAny('*taskwire*', [''])).toBe(false)
+    expect(globNamesAny('*taskwire*', [])).toBe(false)
+  })
+})
+
 describe('matchesArchitecture', () => {
   it('amd64 detection', () => {
     expect(matchesArchitecture('app-amd64.deb', 'amd64')).toBe(true)
@@ -193,6 +234,30 @@ describe('matchesArchitecture', () => {
 
   it('keeps matching an OS-neutral Linux package name', () => {
     expect(matchesArchitecture('app-amd64.deb', 'amd64')).toBe(true)
+  })
+})
+
+describe('globDenotesArchitecture', () => {
+  it('recognises every canonical architecture family', () => {
+    expect(globDenotesArchitecture('*amd64*')).toBe(true)
+    expect(globDenotesArchitecture('*arm64*')).toBe(true)
+    expect(globDenotesArchitecture('*armv7*')).toBe(true)
+    expect(globDenotesArchitecture('*i386*')).toBe(true)
+  })
+
+  it('recognises spelling aliases through matchesArchitecture folding', () => {
+    expect(globDenotesArchitecture('*x86_64*')).toBe(true)
+    expect(globDenotesArchitecture('*armhf*')).toBe(true)
+    expect(globDenotesArchitecture('*aarch64*')).toBe(true)
+    expect(globDenotesArchitecture('*x86*')).toBe(true)
+  })
+
+  it('returns false for globs that denote no architecture', () => {
+    expect(globDenotesArchitecture('*.deb')).toBe(false)
+    expect(globDenotesArchitecture('taskwire')).toBe(false)
+    expect(globDenotesArchitecture('*linux*')).toBe(false)
+    expect(globDenotesArchitecture('*')).toBe(false)
+    expect(globDenotesArchitecture('')).toBe(false)
   })
 })
 

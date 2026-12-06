@@ -592,6 +592,92 @@ describe('GitHubService.searchRepositories', () => {
   })
 })
 
+describe('GitHubService typed rate-limit propagation through public getters (T3)', () => {
+  /** Epoch seconds one hour out: past any wait cap, so the request fails fast. */
+  const resetEpoch = Math.floor(Date.now() / 1000) + 3600
+
+  function rateLimited403(url: string, resource: string): HttpResponse {
+    return {
+      status: 403,
+      headers: {
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': String(resetEpoch),
+        'x-ratelimit-resource': resource
+      },
+      body: JSON.stringify({ message: 'API rate limit exceeded' }),
+      url
+    }
+  }
+
+  it('getReleases surfaces GitHubRateLimitError with the reset preserved', async () => {
+    const { client } = stubHttp(async () =>
+      rateLimited403('https://api.github.com/repos/o/r/releases?per_page=100', 'core')
+    )
+    const service = new GitHubService({ httpClient: client, maxRetries: 0 })
+
+    const error = await service.getReleases('o', 'r').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    const typed = error as GitHubRateLimitError
+    expect(typed.reset).toBe(resetEpoch)
+    expect(typed.message).toContain(`reset ${resetEpoch}`)
+    // No token configured: the message names the request as anonymous so the
+    // UI can suggest authenticating to raise the limit.
+    expect(typed.message).toContain('anonymous')
+  })
+
+  it('getRepository surfaces GitHubRateLimitError with the reset preserved', async () => {
+    const { client } = stubHttp(async () =>
+      rateLimited403('https://api.github.com/repos/o/r', 'core')
+    )
+    const service = new GitHubService({ httpClient: client, maxRetries: 0 })
+
+    const error = await service.getRepository('o', 'r').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    const typed = error as GitHubRateLimitError
+    expect(typed.reset).toBe(resetEpoch)
+    expect(typed.message).toContain(`reset ${resetEpoch}`)
+    expect(typed.message).toContain('anonymous')
+  })
+
+  it('searchRepositories surfaces GitHubRateLimitError with the reset preserved', async () => {
+    const { client } = stubHttp(async () =>
+      rateLimited403('https://api.github.com/search/repositories', 'search')
+    )
+    const service = new GitHubService({
+      httpClient: client,
+      maxRetries: 0,
+      searchMinIntervalMs: 0
+    })
+
+    const error = await service.searchRepositories('pacstall').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    const typed = error as GitHubRateLimitError
+    expect(typed.reset).toBe(resetEpoch)
+    expect(typed.message).toContain(`reset ${resetEpoch}`)
+  })
+
+  it('a plain 500 still throws the generic load-failure message', async () => {
+    const { client } = stubHttp(async () => ({
+      status: 500,
+      headers: {},
+      body: 'boom',
+      url: 'https://api.github.com/repos/o/r'
+    }))
+    const service = new GitHubService({ httpClient: client })
+
+    await expect(service.getReleases('o', 'r')).rejects.toThrow('Failed to load releases: 500')
+    await expect(service.getRepository('o', 'r')).rejects.toThrow(
+      'Failed to load repository: 500'
+    )
+    // Positive control: neither generic failure is a typed rate-limit error.
+    const error = await service.getReleases('o', 'r').catch((err: unknown) => err)
+    expect(error).not.toBeInstanceOf(GitHubRateLimitError)
+  })
+})
+
 describe('GitHubService getGithubReleaseAssets', () => {
   /** A minimal classifier standing in for the installer's identifyAssetType. */
   function classify(name: string): InstallType | null {
@@ -1461,5 +1547,348 @@ describe('GitHubService bounded response cache (criteria 6)', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+/**
+ * The N=1 FIFO core pacer: core requests are serialised so a queued call sees
+ * the slot an earlier call already reserved (decrement-before-send), which stops
+ * N concurrent distinct-URL calls from all passing `remaining > 0` and
+ * overshooting the budget. Identical-URL coalescing and the search cadence tail
+ * are preserved.
+ *
+ * Mutation falsification each assertion is paired with:
+ *  - serialisation: dropping the core tail lets every concurrent call reach the
+ *    transport, so `maxActive` climbs above 1 and the transport call count
+ *    exceeds the budget;
+ *  - decrement-before-send: moving the spend back after the transport lets the
+ *    queued calls all pass the gate, so the transport call count exceeds the
+ *    budget;
+ *  - within-cap wait: the far-reset case throwing instead of waiting would make
+ *    the second request never issue (request count stuck at 1);
+ *  - coalescing: removing the inFlight map would issue two transports for the
+ *    same URL.
+ */
+describe('GitHubService core FIFO pacer (criteria 1-4)', () => {
+  function farReset(): number {
+    return Math.floor(Date.now() / 1000) + 3600
+  }
+
+  it('serializes N concurrent distinct-URL core calls and never spends beyond the budget', async () => {
+    const resetEpoch = farReset()
+    // A tiny shared budget the responses walk down to zero; the service must
+    // never issue more transports than the budget allows.
+    let budget = 2
+    let active = 0
+    let maxActive = 0
+    const { request, client } = stubHttp(async (): Promise<HttpResponse> => {
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      // Yield so an unserialized overlap would be observable.
+      await flush()
+      active -= 1
+      const after = budget - 1
+      budget = Math.max(0, after)
+      return {
+        status: 200,
+        headers: {
+          'x-ratelimit-remaining': String(Math.max(0, after)),
+          'x-ratelimit-reset': String(resetEpoch)
+        },
+        body: JSON.stringify({ full_name: 'o/r' }),
+        url: 'https://api.github.com/repos/o/r'
+      }
+    })
+    const service = new GitHubService({ httpClient: client })
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 5 }, (_, i) => service.getRepository('o', `r${i}`))
+    )
+
+    // Positive control: at most one core request is ever in flight.
+    expect(maxActive).toBe(1)
+    // Budget of 2: exactly two transports, the rest fail fast at the gate.
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(2)
+    expect(results.filter((r) => r.status === 'rejected')).toHaveLength(3)
+    // Every refused call is the typed rate-limit error, and the budget never
+    // went negative.
+    for (const r of results) {
+      if (r.status === 'rejected') expect(r.reason).toBeInstanceOf(GitHubRateLimitError)
+    }
+    expect(service.getTrackedBudgetRemaining()).toBe(0)
+  })
+
+  it('waits for x-ratelimit-reset within the cap then issues the queued core request', async () => {
+    vi.useFakeTimers()
+    try {
+      const now = Date.now()
+      const resetEpoch = Math.floor(now / 1000) + 2 // 2s away, within a 5s cap
+      let call = 0
+      const { request, client } = stubHttp(async (): Promise<HttpResponse> => {
+        call += 1
+        return {
+          status: 200,
+          headers: {
+            'x-ratelimit-remaining': call === 1 ? '0' : '5',
+            'x-ratelimit-reset': String(resetEpoch)
+          },
+          body: JSON.stringify({ full_name: 'o/r' }),
+          url: 'https://api.github.com/repos/o/r'
+        }
+      })
+      const service = new GitHubService({ httpClient: client, rateLimitWaitCapMs: 5000 })
+
+      await service.getRepository('o', 'r')
+      const pending = service.getRepository('o', 'r2')
+
+      // Not yet: the queued call is gated on the reset wait (~3s).
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(request).toHaveBeenCalledTimes(1)
+
+      // Past the reset wait: the queued request issues.
+      await vi.advanceTimersByTimeAsync(2100)
+      await pending
+
+      expect(request).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('throws GitHubRateLimitError naming the reset when the wait exceeds the cap', async () => {
+    const resetEpoch = farReset()
+    const { request, client } = stubHttp(async (): Promise<HttpResponse> => ({
+      status: 200,
+      headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(resetEpoch) },
+      body: JSON.stringify({ full_name: 'o/r' }),
+      url: 'https://api.github.com/repos/o/r'
+    }))
+    const service = new GitHubService({ httpClient: client })
+
+    await service.getRepository('o', 'r')
+    const error = await service.getRepository('o', 'r2').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    expect((error as GitHubRateLimitError).message).toContain(`reset ${resetEpoch}`)
+    expect((error as GitHubRateLimitError).reset).toBe(resetEpoch)
+    // Never hammer while exhausted.
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('still coalesces identical-URL core calls into one request', async () => {
+    let resolveTransport: (value: HttpResponse) => void = () => {}
+    const { request, client } = stubHttp(
+      () =>
+        new Promise<HttpResponse>((resolve) => {
+          resolveTransport = resolve
+        })
+    )
+    const service = new GitHubService({ httpClient: client })
+
+    // Positive control: the first call reaches the transport.
+    const one = service.getRepository('o', 'r')
+    await flush()
+    expect(request).toHaveBeenCalledTimes(1)
+
+    // A second identical call joins the in-flight request.
+    const two = service.getRepository('o', 'r')
+    await flush()
+    expect(request).toHaveBeenCalledTimes(1)
+
+    resolveTransport(repoResponse())
+    const [a, b] = await Promise.all([one, two])
+
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(a).toEqual(b)
+  })
+})
+
+/**
+ * T2: an invalid/expired token (401, or 403 with `{"message":"Bad credentials"}`)
+ * must not be assumed to spend the 5000/h authenticated budget. The service marks
+ * the token rejected for the rest of the process, retries the current request once
+ * unauthenticated against the anon budget, and never loops. Each assertion is
+ * paired with a control: the first attempt's `Authorization` header proves the
+ * token WAS sent before the downgrade, and the retry's absent header proves the
+ * request was reissued without it.
+ */
+describe('GitHubService anon downgrade on an invalid token (T2)', () => {
+  const BAD_CREDENTIALS = JSON.stringify({ message: 'Bad credentials' })
+
+  it('retries unauthenticated and spends the anon budget when a token gets 401', async () => {
+    let call = 0
+    const { request, client } = stubHttp(async (): Promise<HttpResponse> => {
+      call += 1
+      if (call === 1) {
+        return {
+          status: 401,
+          headers: {},
+          body: BAD_CREDENTIALS,
+          url: 'https://api.github.com/repos/o/r'
+        }
+      }
+      return {
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ full_name: 'o/r' }),
+        url: 'https://api.github.com/repos/o/r'
+      }
+    })
+    const service = new GitHubService({
+      httpClient: client,
+      getSettings: async () => ({ github_token: 'secret-token' })
+    })
+
+    const result = await service.getRepository('o', 'r')
+
+    expect(result['full_name']).toBe('o/r')
+    expect(request).toHaveBeenCalledTimes(2)
+    // Control: the token WAS sent on the first attempt, then omitted on the retry.
+    expect(request.mock.calls[0][1]?.headers?.['Authorization']).toBe('Bearer secret-token')
+    expect(request.mock.calls[1][1]?.headers?.['Authorization']).toBeUndefined()
+    // Anon core seed (60) minus one spend = 59. Had the request stayed on the auth
+    // budget it would have read 4999, so 59 proves the anon budget was spent.
+    expect(service.getTrackedBudgetRemaining('core')).toBe(59)
+  })
+
+  it('downgrades the same way on a 403 with a Bad credentials body', async () => {
+    let call = 0
+    const { request, client } = stubHttp(async (): Promise<HttpResponse> => {
+      call += 1
+      if (call === 1) {
+        return {
+          status: 403,
+          headers: {},
+          body: BAD_CREDENTIALS,
+          url: 'https://api.github.com/repos/o/r'
+        }
+      }
+      return {
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ full_name: 'o/r' }),
+        url: 'https://api.github.com/repos/o/r'
+      }
+    })
+    const service = new GitHubService({
+      httpClient: client,
+      getSettings: async () => ({ github_token: 'secret-token' })
+    })
+
+    await service.getRepository('o', 'r')
+
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(request.mock.calls[1][1]?.headers?.['Authorization']).toBeUndefined()
+    expect(service.getTrackedBudgetRemaining('core')).toBe(59)
+  })
+
+  it('sends later requests straight to anon once a token has been rejected', async () => {
+    const sentAuth: Array<string | undefined> = []
+    let call = 0
+    const { request, client } = stubHttp(async (url, init): Promise<HttpResponse> => {
+      call += 1
+      sentAuth.push(init?.headers?.['Authorization'])
+      if (call === 1) {
+        return { status: 401, headers: {}, body: BAD_CREDENTIALS, url }
+      }
+      return { status: 200, headers: {}, body: JSON.stringify({ full_name: 'o/r' }), url }
+    })
+    const service = new GitHubService({
+      httpClient: client,
+      getSettings: async () => ({ github_token: 'secret-token' })
+    })
+
+    await service.getRepository('o', 'r')
+    await service.getRepository('o', 'r2')
+
+    // Exactly one token attempt ever: the 401 first attempt, then anon-only.
+    expect(sentAuth).toEqual(['Bearer secret-token', undefined, undefined])
+    expect(request).toHaveBeenCalledTimes(3)
+  })
+
+  it('stops after one unauthenticated retry even if the retry is also rejected', async () => {
+    let call = 0
+    const { request, client } = stubHttp(async (url): Promise<HttpResponse> => {
+      call += 1
+      return { status: 401, headers: {}, body: BAD_CREDENTIALS, url }
+    })
+    const service = new GitHubService({
+      httpClient: client,
+      getSettings: async () => ({ github_token: 'secret-token' })
+    })
+
+    const error = await service.getRepository('o', 'r').catch((err: unknown) => err)
+
+    // The anon retry's 401 is returned as-is; no third attempt, no loop.
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toContain('401')
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(request.mock.calls[1][1]?.headers?.['Authorization']).toBeUndefined()
+  })
+
+  it('never leaks the rejected token into debug logs or thrown errors', async () => {
+    const logs: string[] = []
+    let call = 0
+    const { client } = stubHttp(async (url): Promise<HttpResponse> => {
+      call += 1
+      if (call === 1) {
+        return { status: 401, headers: {}, body: BAD_CREDENTIALS, url }
+      }
+      return {
+        status: 403,
+        headers: {
+          'x-ratelimit-remaining': '0',
+          'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 3600)
+        },
+        body: JSON.stringify({ message: 'API rate limit exceeded' }),
+        url
+      }
+    })
+    const service = new GitHubService({
+      httpClient: client,
+      maxRetries: 0,
+      getSettings: async () => ({ github_token: 'secret-token' }),
+      debugLog: (_category, message) => {
+        logs.push(message)
+      }
+    })
+
+    const error = await service.getRepository('o', 'r').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    // Control: the downgrade path did log, so the absence check is non-vacuous.
+    expect(logs.length).toBeGreaterThan(0)
+    const corpus = [String((error as Error).message), ...logs].join('\n')
+    expect(corpus).not.toContain('secret-token')
+  })
+
+  it('fails fast with the typed error when the anon fallback is also exhausted', async () => {
+    const resetEpoch = Math.floor(Date.now() / 1000) + 3600
+    let call = 0
+    const { request, client } = stubHttp(async (url): Promise<HttpResponse> => {
+      call += 1
+      if (call === 1) {
+        return { status: 401, headers: {}, body: BAD_CREDENTIALS, url }
+      }
+      return {
+        status: 200,
+        headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(resetEpoch) },
+        body: JSON.stringify({ full_name: 'o/r' }),
+        url
+      }
+    })
+    const service = new GitHubService({
+      httpClient: client,
+      getSettings: async () => ({ github_token: 'secret-token' })
+    })
+
+    await service.getRepository('o', 'r')
+    // Token already rejected and the anon core budget is now 0: the next call
+    // must fail fast with the typed error instead of retrying the token or looping.
+    const error = await service.getRepository('o', 'r2').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    expect(request).toHaveBeenCalledTimes(2)
   })
 })

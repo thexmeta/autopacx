@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 PlebOne
 
-import { lazy, Suspense, useState, type JSX } from 'react'
+import { lazy, Suspense, useEffect, useState, type JSX } from 'react'
 import { AppList } from './components/app-list'
 import { DebPackageList } from './components/deb-package-list'
 import { DiscoverView } from './components/discover-view'
@@ -45,8 +45,27 @@ export function App(): JSX.Element {
   const [view, setView] = useState<View>('apps')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [debugLogOpen, setDebugLogOpen] = useState(false)
+  // The static bridge field is a build-time literal; the runtime version comes
+  // from the main process (app.getVersion), so show it once it resolves. The
+  // static value seeds the first paint so the label is never blank.
+  const [version, setVersion] = useState(window.autopacx.version)
   const { theme, toggleTheme } = useTheme()
   const copy = VIEW_COPY[view]
+
+  useEffect(() => {
+    let active = true
+    window.autopacx
+      .getVersion()
+      .then((value) => {
+        if (active) setVersion(value)
+      })
+      .catch(() => {
+        // Keep the static fallback if the IPC call fails.
+      })
+    return () => {
+      active = false
+    }
+  }, [])
 
   return (
     <NotificationsProvider>
@@ -59,7 +78,7 @@ export function App(): JSX.Element {
             onToggleTheme={toggleTheme}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenDebugLog={() => setDebugLogOpen(true)}
-            version={window.autopacx.version}
+            version={version}
           />
           <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
             <header className="border-b border-border px-6 py-4">

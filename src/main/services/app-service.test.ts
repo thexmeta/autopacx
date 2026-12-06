@@ -419,7 +419,7 @@ describe('AppService.install', () => {
     expect(forwarded?.folderName).toBe('bad_folder')
   })
 
-  it('forwards no folder name at all when no stored candidate passes the grammar', async () => {
+  it('derives a folder name when no stored candidate passes the grammar', async () => {
     const app = trackedApp({
       installType: InstallType.appFolder,
       installedVersion: 'v1.0.0',
@@ -435,8 +435,8 @@ describe('AppService.install', () => {
     vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
     vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.tar.gz')
 
-    // Without a usable stored folder the forward carries no appFolder options,
-    // so no /usr/bin link can be aimed at a folder the helper would refuse.
+    // The stored `/opt/bad folder` is refused by the grammar, so the builder
+    // falls back to the repo-derived name instead of shipping no folder.
     vi.mocked(h.installer.installPackage).mockResolvedValue({
       launchCommand: null,
       packageName: null
@@ -444,7 +444,39 @@ describe('AppService.install', () => {
     await h.service.install(app, {})
 
     const forwarded = vi.mocked(h.installer.installPackage).mock.calls[0]?.[2]
-    expect(forwarded ?? {}).not.toHaveProperty('folderName')
+    expect(forwarded?.folderName).toBe('repo')
+  })
+
+  it('derives a folder name when the stored install type is unset and the asset is an archive', async () => {
+    // Reproduces the skills-cli failure: a "Not specified" app (installType
+    // null) whose release asset is an archive. The renderer collects no folder
+    // name, so the main process must resolve appFolder from the asset and
+    // derive the fallback itself instead of throwing in the installer.
+    const app = trackedApp({ installType: null, repoName: 'skills-cli', displayName: 'Skills CLI' })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'skills-cli.tar.gz',
+      downloadUrl: 'https://example.com/skills-cli.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/skills-cli.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/opt/skills-cli/skills',
+      packageName: null
+    })
+
+    const updated = await h.service.install(app, {})
+
+    expect(h.installer.installPackage).toHaveBeenCalledWith(
+      '/tmp/skills-cli.tar.gz',
+      InstallType.appFolder,
+      expect.objectContaining({ folderName: 'skills-cli' })
+    )
+    // installType was unset; the resolved type is persisted, as is /opt/<name>.
+    expect(updated.installType).toBe(InstallType.appFolder)
+    expect(updated.targetPath).toBe('/opt/skills-cli')
   })
 
   it('persists the release publish date on install', async () => {
@@ -1908,6 +1940,9 @@ describe('AppService.add / update / remove', () => {
 
     expect(h.getApps().map((app) => app.id)).toEqual([1])
     expect(h.getApps()[0]?.displayName).toBe('Renamed')
+
+    await expect(h.service.remove(99)).rejects.toThrow(/not found/)
+    expect(h.getApps().map((app) => app.id)).toEqual([1])
   })
 
   it('rejects an install type change while the app is installed', async () => {

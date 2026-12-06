@@ -85,6 +85,70 @@ describe('release-selection filterAssets', () => {
     )
     expect(filterAssets(r, { architectures: ['amd64'] }, appAware)).toEqual([])
   })
+
+  /**
+   * Classifier for the app-name glob cases: the bare executable is a binary
+   * only through the app context, an `.AppImage` is always an AppImage, and
+   * every other name (e.g. `taskwire.sha256`) is unrecognised.
+   */
+  const appNameClassify: AssetClassifier = (name, app) => {
+    if (name === 'taskwire') return app == null ? null : InstallType.binary
+    if (name.toLowerCase().endsWith('.appimage')) return InstallType.appImage
+    return null
+  }
+
+  function taskwireApp(): TrackedApp {
+    return new TrackedApp({
+      repoOwner: 'majoraexp',
+      repoName: 'Taskwire',
+      displayName: 'Taskwire',
+      launchCommand: '/usr/bin/taskwire',
+      createdAt: new Date('2026-01-01T00:00:00Z')
+    })
+  }
+
+  it("keeps both assets when the filter glob names the app's own name", () => {
+    const r = release({
+      assets: [asset('taskwire'), asset('Taskwire-x86_64.AppImage'), asset('taskwire.sha256')]
+    })
+
+    const result = filterAssets(
+      r,
+      { assetFilterPattern: 'taskwire', app: taskwireApp() },
+      appNameClassify
+    )
+
+    // The stored app-name glob documents "this app's files": the bare binary
+    // and the app-named AppImage both survive, while the `.sha256` companion
+    // is still dropped because it is not installable.
+    expect(result.map((a) => a.name)).toEqual(['taskwire', 'Taskwire-x86_64.AppImage'])
+  })
+
+  it('keeps a non-app-name glob mismatch final', () => {
+    const r = release({ assets: [asset('taskwire'), asset('app-amd64.deb')] })
+
+    const result = filterAssets(
+      r,
+      { assetFilterPattern: '*.deb', app: taskwireApp() },
+      appNameClassify
+    )
+
+    expect(result.map((a) => a.name)).toEqual(['app-amd64.deb'])
+  })
+
+  it('does not rescue an app-name glob that names a different app', () => {
+    const otherApp = new TrackedApp({
+      repoOwner: 'matrohin',
+      repoName: 'prock',
+      displayName: 'prock',
+      createdAt: new Date('2026-01-01T00:00:00Z')
+    })
+    const r = release({ assets: [asset('Taskwire-x86_64.AppImage')] })
+
+    expect(
+      filterAssets(r, { assetFilterPattern: 'taskwire', app: otherApp }, appNameClassify)
+    ).toEqual([])
+  })
 })
 
 describe('release-selection findLatestMatchingRelease', () => {

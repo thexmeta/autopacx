@@ -63,6 +63,8 @@ export type {
 
 export {
   matchesGlobPattern,
+  globNamesAny,
+  globDenotesArchitecture,
   isForeignOsAsset,
   matchesArchitecture,
   findMatchingArchitectures

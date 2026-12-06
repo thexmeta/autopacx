@@ -1008,6 +1008,9 @@ describe('app CRUD', () => {
     const h = makeHarness({ apps: [trackedApp({ id: 1 }), trackedApp({ id: 2 })] })
     await h.handlers.deleteApp([1])
     expect(h.getApps().map((app) => app.id)).toEqual([2])
+
+    await expect(h.handlers.deleteApp([99])).rejects.toThrow(/not found/)
+    expect(h.getApps().map((app) => app.id)).toEqual([2])
   })
 })
 

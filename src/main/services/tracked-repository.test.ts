@@ -106,11 +106,14 @@ describe('TrackedRepository apps', () => {
     await expect(repo.updateApp(noId)).rejects.toThrow(/without an id/)
   })
 
-  it('deletes by id and reports how many of a set were removed', async () => {
+  it('deletes by id, rejects an absent id and reports how many of a set were removed', async () => {
     const harness = makeStore({ apps: [app(1), app(2), app(3)] })
     const repo = new TrackedRepository(harness.store)
 
     await repo.deleteApp(2)
+    expect(harness.apps().map((entry) => entry.id)).toEqual([1, 3])
+
+    await expect(repo.deleteApp(99)).rejects.toThrow(/not found/)
     expect(harness.apps().map((entry) => entry.id)).toEqual([1, 3])
 
     const removed = await repo.deleteApps([1, 99])

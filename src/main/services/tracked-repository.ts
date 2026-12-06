@@ -51,10 +51,14 @@ export class TrackedRepository {
     await this.store.writeApps(apps)
   }
 
-  /** Removes the app with `id` (a no-op when it is not tracked). */
+  /** Removes the app with `id`; throws when it is not tracked. */
   async deleteApp(id: number): Promise<void> {
     const apps = await this.store.readApps()
-    await this.store.writeApps(apps.filter((app) => app.id !== id))
+    const remaining = apps.filter((app) => app.id !== id)
+    if (remaining.length === apps.length) {
+      throw new Error(`App with id ${id} not found in database`)
+    }
+    await this.store.writeApps(remaining)
   }
 
   /** Removes every app whose id is in `ids`; returns how many were removed. */

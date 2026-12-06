@@ -43,6 +43,53 @@ export function matchesGlobPattern(input: string, pattern: string): boolean {
 }
 
 /**
+ * The literal text a glob alternative names: every glob metacharacter (`*`,
+ * `?`) removed and the result trimmed. `*task*` names `task`; `*` names
+ * nothing.
+ */
+function globLiteralText(pattern: string): string {
+  return pattern.replace(/[*?]/g, '').trim()
+}
+
+/**
+ * Returns `true` when [pattern] names one of [names]: the pattern's literal
+ * text (glob metacharacters stripped, case-insensitive) is a whole-token prefix
+ * of a name — it equals the name, or the name starts with it and continues with
+ * a non-alphanumeric separator. A literal that only sits mid-name (`wire` in
+ * `taskwire`) or as a suffix (`taskwire` in `my-taskwire-cli`) does not count.
+ * Every comma-separated alternative is checked, matching
+ * {@link matchesGlobPattern}'s list semantics.
+ *
+ * Lets a caller recognise a stored glob that filters by an app's own identity
+ * (`taskwire`) rather than by architecture or file format, where a literal
+ * glob mismatch is not an intentional exclusion.
+ */
+export function globNamesAny(pattern: string, names: readonly string[]): boolean {
+  const candidates = names
+    .map((name) => name.trim().toLowerCase())
+    .filter((name) => name.length > 0)
+  if (candidates.length === 0) return false
+
+  return pattern.split(',').some((alternative) => {
+    const literal = globLiteralText(alternative).toLowerCase()
+    if (literal.length === 0) return false
+    return candidates.some((name) => hasWholeTokenPrefix(name, literal))
+  })
+}
+
+/**
+ * Returns `true` when [literal] is a whole-token prefix of [name]: the name
+ * starts with it and either ends there or continues with a non-alphanumeric
+ * separator. `taskwire` is a whole-token prefix of `taskwire-x86_64` but not of
+ * `taskwirecli`; `wire` is not a prefix of `taskwire` at all.
+ */
+function hasWholeTokenPrefix(name: string, literal: string): boolean {
+  if (!name.startsWith(literal)) return false
+  if (name.length === literal.length) return true
+  return !/[a-z0-9]/.test(name[literal.length])
+}
+
+/**
  * OS tokens that identify an asset built for a platform other than Linux.
  *
  * Deliberately excludes `android`, `ios` and `apple`: those words appear in
@@ -131,6 +178,34 @@ export function matchesArchitecture(fileName: string, architecture: string): boo
     default:
       return lowerName.includes(lowerArch)
   }
+}
+
+/**
+ * One probe per architecture family {@link matchesArchitecture} distinguishes.
+ * Probing the canonical name is enough: the alias map (amd64~x86_64~x64,
+ * arm64~aarch64, …) resolves every spelling to its family, so this is the
+ * single source of the family list.
+ */
+export const GLOB_ARCH_PROBES = ['amd64', 'arm64', 'arm', 'i386'] as const
+
+/**
+ * Every architecture family [pattern] denotes, in probe order; empty when the
+ * pattern names no architecture. A pattern is probed like an asset name, so
+ * `matchesArchitecture`'s alias folding lets `*x86_64*` denote amd64 and
+ * `*armhf*` denote arm.
+ */
+export function denotedArchitectureFamilies(pattern: string): string[] {
+  return GLOB_ARCH_PROBES.filter((arch) => matchesArchitecture(pattern, arch))
+}
+
+/**
+ * Returns `true` when [pattern] denotes an architecture: one of its
+ * comma-separated alternatives names a family {@link matchesArchitecture}
+ * distinguishes, or a spelling alias of one (`*x86_64*` for amd64, `*armhf*`
+ * for arm). A non-arch glob (`*.deb`, an app name) denotes nothing.
+ */
+export function globDenotesArchitecture(pattern: string): boolean {
+  return denotedArchitectureFamilies(pattern).length > 0
 }
 
 /** Returns every architecture in [architectures] that [fileName] matches. */

@@ -112,6 +112,39 @@ describe('error notification', () => {
   })
 })
 
+describe('delete notification', () => {
+  it('reports the domain error locally for a row that hydrated without an id', async () => {
+    const wire = appWire({ id: null })
+    const deleteApp = vi.fn().mockResolvedValue(undefined)
+    installMockApi({ getApps: vi.fn().mockResolvedValue([wire]), deleteApp })
+
+    renderWithProviders(<AppList />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete App One' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('App with id null not found in database')
+    expect(deleteApp).not.toHaveBeenCalled()
+  })
+
+  it('surfaces the delete failure through the IPC path when the id is missing from the store', async () => {
+    const wire = appWire({ id: 7 })
+    const deleteApp = vi.fn().mockRejectedValue(new Error('App with id 7 not found in database'))
+    installMockApi({ getApps: vi.fn().mockResolvedValue([wire]), deleteApp })
+
+    renderWithProviders(<AppList />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete App One' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(/Delete failed/)
+    await waitFor(() => expect(deleteApp).toHaveBeenCalledTimes(1))
+    expect(deleteApp).toHaveBeenCalledWith(7)
+  })
+})
+
 describe('batch progress', () => {
   it('shows a progress bar driven by the onEvent channel', async () => {
     const listeners: Array<(event: BatchProgressEvent) => void> = []

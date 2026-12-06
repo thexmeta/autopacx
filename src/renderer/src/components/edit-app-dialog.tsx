@@ -6,6 +6,7 @@ import { z } from 'zod'
 import {
   formatRepoReference,
   formatRepositoryReference,
+  globDenotesArchitecture,
   groupAssetsByInstallType,
   installTypeDisplayName,
   installTypeFromString,
@@ -332,6 +333,23 @@ export type EditAppDialogProps = {
   onClose: () => void
 }
 
+/**
+ * The asset-filter seed for the edit form.
+ *
+ * A stored non-arch glob with no stored architectures matches nothing in the
+ * release picker: a non-arch glob mismatch is final at the core glob gate (see
+ * `matchesGlobArchLeniency` in core/release-selection.ts), so the dialog would
+ * open on "No downloadable packages found.". Such a stored glob is seeded as ''
+ * (no filter) instead; an arch-denoting glob and every architecture selection
+ * are seeded exactly as stored.
+ */
+function seedAssetFilterPattern(app: TrackedApp | null): string {
+  const pattern = app?.assetFilterPattern
+  if (app == null || pattern == null || pattern.length === 0) return ''
+  if (app.architectures.length > 0) return pattern
+  return globDenotesArchitecture(pattern) ? pattern : ''
+}
+
 /** Dialog for editing an existing tracked app, calling `updateApp` on save. */
 export function EditAppDialog({ open, app, onClose }: EditAppDialogProps): JSX.Element | null {
   const { updateApp } = useActions()
@@ -347,7 +365,7 @@ export function EditAppDialog({ open, app, onClose }: EditAppDialogProps): JSX.E
           ? app.repoUrl
           : formatRepoReference(app.repoOwner, app.repoName)
         : '',
-    assetFilterPattern: app?.assetFilterPattern ?? '',
+    assetFilterPattern: seedAssetFilterPattern(app),
     tagPrefix: app?.tagPrefix ?? '',
     architectures: app?.architectures ?? [],
     includePrerelease: app?.includePrerelease ?? false,
