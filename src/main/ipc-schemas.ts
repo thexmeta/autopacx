@@ -391,6 +391,11 @@ export const InstallTargetSuggestionSchema = z.object({
   writable: z.boolean(),
   onPath: z.boolean(),
   ownedByPackage: z.boolean(),
+  /**
+   * Whether the directory is a legitimate install target (package-owned or
+   * AutoPacX-managed). Optional so older payloads that omit it still parse.
+   */
+  isManaged: z.boolean().optional(),
   recommended: z.boolean()
 })
 

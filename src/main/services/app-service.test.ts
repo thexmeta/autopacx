@@ -488,6 +488,50 @@ describe('AppService.install', () => {
     expect(h.getApps()[0]?.targetPath).toBe('/usr/bin/skills')
   })
 
+  it('prefers the entered package name over the repo name for the appFolder folder and launcher', async () => {
+    // Complaint 2: the user typed package name `skills`, but the repo name
+    // `skills-cli` won and the launcher became /usr/bin/skills-cli. A "Not
+    // specified" app (installType null) whose asset is an archive resolves to
+    // appFolder; with no explicit folder/target the derived folder name must
+    // come from packageName, so the /opt folder and /usr/bin launcher are
+    // `skills`, never `skills-cli`.
+    const app = trackedApp({
+      installType: null,
+      repoName: 'skills-cli',
+      packageName: 'skills',
+      displayName: 'Skills CLI'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'skills-cli.tar.gz',
+      downloadUrl: 'https://example.com/skills-cli.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/skills-cli.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/opt/skills/skills',
+      packageName: null
+    })
+
+    const updated = await h.service.install(app, {})
+
+    expect(h.installer.installPackage).toHaveBeenCalledWith(
+      '/tmp/skills-cli.tar.gz',
+      InstallType.appFolder,
+      expect.objectContaining({ folderName: 'skills' })
+    )
+    const forwarded = vi.mocked(h.installer.installPackage).mock.calls[0]?.[2]
+    expect(forwarded?.folderName).toBe('skills')
+    expect(forwarded?.folderName).not.toBe('skills-cli')
+    expect(updated.launchCommand).toBe('/opt/skills/skills')
+    expect(updated.launchCommand).toContain('/skills')
+    expect(updated.launchCommand).not.toContain('skills-cli')
+    expect(updated.targetPath).toBe('/opt/skills')
+    expect(updated.targetPath).not.toBe('/opt/skills-cli')
+  })
+
   it('still derives a folder name when neither a folder name nor a target path is supplied', async () => {
     // The auto-detect path for a "Not specified" app must survive the target
     // guard: with no caller choice at all, the repo name is the only source.

@@ -73,7 +73,7 @@ export function InstallOptionsDialog({
   // derived from the repo name and the field is read-only. Editing the name (or
   // choosing Manual) flips `manualFolder` on, and "Use auto-detected" re-derives
   // it and flips back so the dialog returns to the auto default.
-  const autoFolderName = folderNameFromRepo(app.repoName, app.displayName)
+  const autoFolderName = folderNameFromRepo(app.packageName ?? app.repoName, app.displayName)
   const [folderName, setFolderName] = useState(() => (isAppFolder ? autoFolderName : ''))
   const [manualFolder, setManualFolder] = useState(false)
   const [folderError, setFolderError] = useState<string | undefined>(undefined)

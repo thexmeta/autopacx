@@ -77,7 +77,7 @@ function appFolderInstallOptions(
   } else if (explicitTarget) {
     folderName = storedTargetFolder(options.targetPath ?? null)
   } else {
-    folderName = folderNameFromRepo(app.repoName, app.displayName)
+    folderName = folderNameFromRepo(app.packageName ?? app.repoName, app.displayName)
   }
   if (folderName == null) return null
   const explicit =

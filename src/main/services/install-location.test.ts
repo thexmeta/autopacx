@@ -270,19 +270,31 @@ describe('suggestInstallTargets', () => {
     expect(entry?.isManaged).toBe(true)
   }, 15_000)
 
-  it('omits a non-managed, non-writable /opt/<other>/bin candidate', async () => {
-    // A unique path under the real `/opt` that provably does not exist, so it is
-    // neither package-owned nor writable and stands in for an orphan tree such
-    // as the reported `/opt/skills-cli/bin`.
-    const orphan = `/opt/autopacx-orphan-${process.pid}-${Date.now()}/bin`
-    await expect(stat(orphan)).rejects.toThrow()
+  it('omits a real writable /opt/<other>/bin orphan candidate', async () => {
+    // A REAL, writable orphan tree under a temp root standing in for `/opt`:
+    // `<optRoot>/vendor/bin` exists, is owned by us, and is writable. The old
+    // test only used a non-existent path (writable == false), so a writable
+    // `/opt/<vendor>/bin` leak survived. `optRoot` is the injectable seam that
+    // lets the test point the `/opt` checks at a temp dir; `isDirWritable` is
+    // spied to true so the writable-but-unmanaged case is exercised even on a
+    // host where the temp dir's real mode would answer differently.
+    const optRoot = join(tmp, 'opt')
+    const orphan = join(optRoot, 'vendor', 'bin')
+    await mkdir(orphan, { recursive: true })
+    const writable = vi
+      .spyOn(InstallLocationResolver, 'isDirWritable')
+      .mockImplementation(async (dir) => dir === orphan)
+    try {
+      const targets = await suggestInstallTargets(app({ repoName: 'myrepo' }), {
+        pathDirs: [orphan],
+        home: join(tmp, 'home'),
+        optRoot
+      })
 
-    const targets = await suggestInstallTargets(app({ repoName: 'myrepo' }), {
-      pathDirs: [orphan],
-      home: join(tmp, 'home')
-    })
-
-    expect(targets.map((target) => target.path)).not.toContain(orphan)
+      expect(targets.map((target) => target.path)).not.toContain(orphan)
+    } finally {
+      writable.mockRestore()
+    }
   }, 15_000)
 
   it('keeps a package-owned directory and marks it managed', async () => {

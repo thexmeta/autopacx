@@ -539,9 +539,31 @@ describe('result schemas — pacstall and GitHub search', () => {
         writable: true,
         onPath: true,
         ownedByPackage: false,
+        isManaged: true,
         recommended: true
       }).success
     ).toBe(true)
+    // `isManaged` is optional: an older payload without it still parses.
+    expect(
+      InstallTargetSuggestionSchema.safeParse({
+        path: '/home/u/.local/bin',
+        writable: true,
+        onPath: true,
+        ownedByPackage: false,
+        recommended: true
+      }).success
+    ).toBe(true)
+    // A non-boolean `isManaged` is rejected.
+    expect(
+      InstallTargetSuggestionSchema.safeParse({
+        path: '/x',
+        writable: true,
+        onPath: false,
+        ownedByPackage: false,
+        isManaged: 'yes',
+        recommended: false
+      }).success
+    ).toBe(false)
     expect(InstallTargetSuggestionSchema.safeParse({ path: '/x', writable: true }).success).toBe(
       false
     )

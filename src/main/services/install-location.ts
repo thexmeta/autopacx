@@ -66,6 +66,11 @@ export interface SuggestInstallTargetsOptions {
   readonly pathDirs?: readonly string[]
   /** Overrides the real `HOME`; defaults to `process.env.HOME`. */
   readonly home?: string
+  /**
+   * Overrides the `/opt` root used for the orphan-tree check; defaults to the
+   * real `/opt`. Injectable so tests can stand a temp dir in for `/opt`.
+   */
+  readonly optRoot?: string
 }
 
 /**
@@ -221,12 +226,12 @@ export class InstallLocationResolver {
  * Suggests directories a raw-binary install could target.
  *
  * Enumerates the process `PATH` followed by the well-known install directories
- * (`~/.local/bin`, `/usr/local/bin`, `/usr/bin`, every `/opt/<name>/bin`) plus
- * the app-specific `/opt/<app>/bin`, deduplicating on the resolved path. Each
- * candidate is marked writable / on-PATH / package-owned, and the best
- * user-writable candidate is flagged `recommended`: `~/.local/bin` wins, then
- * `/usr/local/bin`, then the first remaining writable directory. Restores the
- * Dart `chooseInstallTarget` behaviour.
+ * (`~/.local/bin`, `/usr/local/bin`, `/usr/bin`) plus the app-specific
+ * `/opt/<app>/bin`, deduplicating on the resolved path. Each candidate is marked
+ * writable / on-PATH / package-owned, and the best user-writable candidate is
+ * flagged `recommended`: `~/.local/bin` wins, then `/usr/local/bin`, then the
+ * first remaining writable directory. Restores the Dart `chooseInstallTarget`
+ * behaviour.
  *
  * `pathDirs` and `home` are injectable for tests; they default to the real
  * `PATH` and `HOME`.
@@ -238,6 +243,7 @@ export async function suggestInstallTargets(
   const pathDirs =
     options.pathDirs ?? (process.env.PATH ?? '').split(':').filter((dir) => dir.length > 0)
   const homeDir = options.home ?? process.env.HOME
+  const optRoot = options.optRoot ?? '/opt'
 
   const onPath = new Set(pathDirs.map((dir) => path.resolve(dir)))
 
@@ -273,10 +279,12 @@ export async function suggestInstallTargets(
     })
   )
 
-  // A `/opt/<other>/bin` we neither own nor can write is an orphan tree left by
-  // another vendor (e.g. `/opt/skills-cli/bin`); offering it would let an
-  // install write into a directory no one manages.
-  const offered = candidates.filter((candidate) => !isOrphanOptBin(candidate))
+  // A `/opt/<other>/bin` we do not manage is an orphan tree left by another
+  // vendor (e.g. `/opt/skills-cli/bin`); offering it would let an install write
+  // into a directory no one manages. Only package-owned and AutoPacX-managed
+  // dirs survive; writability alone is not enough (a writable orphan is exactly
+  // the leak this closes).
+  const offered = candidates.filter((candidate) => !isOrphanOptBin(candidate, optRoot))
 
   const recommendedPath = chooseRecommendedPath(offered, homeDir)
   return offered.map((candidate) =>
@@ -297,12 +305,13 @@ function isAutoPacxManagedDir(dir: string, app: TrackedApp, home: string | undef
 }
 
 /**
- * A `/opt/<name>/bin` candidate that is neither package-owned nor AutoPacX-managed
- * and that this user cannot write. It is not a valid install target.
+ * A `/opt/<name>/bin` candidate that is not AutoPacX-managed (not owned by a
+ * system package and not one of this app's own directories). It is not a valid
+ * install target regardless of whether the current user can write to it.
  */
-function isOrphanOptBin(candidate: InstallTargetSuggestion): boolean {
-  if (candidate.isManaged || candidate.writable) return false
-  const segments = path.relative('/opt', candidate.path).split(path.sep)
+function isOrphanOptBin(candidate: InstallTargetSuggestion, optRoot: string): boolean {
+  if (candidate.isManaged) return false
+  const segments = path.relative(optRoot, candidate.path).split(path.sep)
   return segments.length === 2 && segments[1] === 'bin' && segments[0].length > 0
 }
 
@@ -370,6 +379,11 @@ function executableName(app: TrackedApp, launchToken: string | null): string {
 /**
  * Well-known directories, in probe order. Home-relative probes are skipped when
  * `home` is undefined.
+ *
+ * Only the user's `~/.local/bin` and the system-wide `/usr/local/bin` and
+ * `/usr/bin` are offered. The app's own `/opt/<name>/bin` is added separately by
+ * `appSpecificDirs`; enumerating every `/opt/<subdir>/bin` here would offer
+ * unrelated vendor trees the user never asked for.
  */
 async function wellKnownDirs(home: string | undefined): Promise<string[]> {
   const dirs: string[] = []
@@ -378,18 +392,6 @@ async function wellKnownDirs(home: string | undefined): Promise<string[]> {
   }
   dirs.push('/usr/local/bin')
   dirs.push('/usr/bin')
-
-  // Each `/opt/<app>/bin` is a common layout for self-contained bundles.
-  try {
-    const entries = await fs.readdir('/opt', { withFileTypes: true })
-    for (const entity of entries) {
-      if (entity.isDirectory()) {
-        dirs.push(path.join('/opt', entity.name, 'bin'))
-      }
-    }
-  } catch {
-    // A missing or unreadable /opt simply yields no extra candidates.
-  }
   return dirs
 }
 

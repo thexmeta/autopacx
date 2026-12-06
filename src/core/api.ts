@@ -306,6 +306,11 @@ export interface InstallTargetSuggestionWire {
   readonly onPath: boolean
   /** Whether the directory belongs to an installed system package. */
   readonly ownedByPackage: boolean
+  /**
+   * Whether the directory is a legitimate install target (package-owned or
+   * AutoPacX-managed). Optional so older payloads that omit it still type-check.
+   */
+  readonly isManaged?: boolean
   /** Whether this is the top-ranked candidate the UI should pre-select. */
   readonly recommended: boolean
 }

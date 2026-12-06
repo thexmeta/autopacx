@@ -289,6 +289,29 @@ describe('InstallOptionsDialog', () => {
     })
   })
 
+  it('prefers the package name over the repo name for the auto folder name', () => {
+    installMockApi()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({
+          installType: 'appFolder',
+          repoName: 'skills-cli',
+          packageName: 'skills',
+          displayName: 'Skills CLI'
+        })}
+        busy={false}
+        binaries={['skills']}
+        onCancel={() => {}}
+        onConfirm={() => {}}
+      />
+    )
+
+    expect(screen.getByLabelText('Folder name')).toHaveValue('skills')
+    expect(screen.getByText('/opt/skills')).toBeInTheDocument()
+    expect(screen.queryByText('/opt/skills-cli')).not.toBeInTheDocument()
+  })
+
   it('sanitizes the prefilled folder name like the spec asks', () => {
     installMockApi()
 
