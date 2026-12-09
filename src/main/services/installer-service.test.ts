@@ -620,6 +620,27 @@ describe('InstallerService.installPackage appFolder managed destination', () => 
     expect(recorded).toHaveLength(1)
     expect(recorded[0]?.slice(0, 3)).toEqual(['pkexec', HELPER, 'appfolder-install'])
   }, 20_000)
+
+  it('refuses a symlinked destination whose target looks AutoPacX-owned', async () => {
+    // `/opt/<name>` as a symlink names some other tree. A marker planted there
+    // (or a package-owned target) must not make the link itself look owned:
+    // the managed check has to inspect the entry, never what it points at.
+    const tool = await makeElf(join(tmp, 'app-bin'))
+    const archive = await appFolderArchive('linked.tar.gz', [
+      { path: 'bin/app', content: await readFile(tool), mode: 0o755 }
+    ])
+    const elsewhere = join(tmp, 'elsewhere')
+    await mkdir(elsewhere)
+    await writeFile(join(elsewhere, APP_FOLDER_MARKER), '')
+    await symlink(elsewhere, join(optRoot, 'linked'), 'dir')
+
+    await expect(
+      service.installPackage(archive, InstallType.appFolder, { folderName: 'linked' })
+    ).rejects.toBeInstanceOf(InstallFailure)
+
+    expect(recorded).toEqual([])
+    expect(await exists(archive)).toBe(true)
+  }, 20_000)
 })
 
 describe('InstallerService.uninstallPackage appFolder', () => {

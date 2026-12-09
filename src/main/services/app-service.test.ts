@@ -532,6 +532,37 @@ describe('AppService.install', () => {
     expect(updated.targetPath).not.toBe('/opt/skills-cli')
   })
 
+  it('falls back to the repo name when the stored package name is whitespace', async () => {
+    // A persisted blank package name is not a name: `??` keeps it and the
+    // derivation would then read the display name instead of the repo name.
+    // Only a trimmed non-empty package name may replace the repo name.
+    const app = trackedApp({
+      installType: null,
+      repoName: 'skills-cli',
+      packageName: '   ',
+      displayName: 'Fancy Skills Tool'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'skills-cli.tar.gz',
+      downloadUrl: 'https://example.com/skills-cli.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/skills-cli.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue({
+      launchCommand: '/opt/skills-cli/skills',
+      packageName: null
+    })
+
+    await h.service.install(app, {})
+
+    const forwarded = vi.mocked(h.installer.installPackage).mock.calls[0]?.[2]
+    expect(forwarded?.folderName).toBe('skills-cli')
+    expect(forwarded?.folderName).not.toBe('fancy-skills-tool')
+  })
+
   it('still derives a folder name when neither a folder name nor a target path is supplied', async () => {
     // The auto-detect path for a "Not specified" app must survive the target
     // guard: with no caller choice at all, the repo name is the only source.

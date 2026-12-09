@@ -178,6 +178,46 @@ describe('InstallLocationResolver', () => {
     expect(results[0].path).toBe(await realpath(explicit))
   }, 15_000)
 
+  it('resolve finds an executable under the app-specific <optRoot>/<name>/bin', async () => {
+    // cc31009 removed /opt enumeration from wellKnownDirs (correct for the
+    // picker), but resolve() must still find an app already installed under its
+    // own /opt/<name>/bin when that directory is not on PATH.
+    const optRoot = join(tmp, 'opt')
+    const appBin = join(optRoot, 'autopacx-opt-probe', 'bin')
+    await mkdir(appBin, { recursive: true })
+    await makeExecutable(appBin, 'autopacx-opt-probe')
+
+    const results = await resolver.resolve(app({ repoName: 'autopacx-opt-probe' }), {
+      pathDirs: [join(tmp, 'empty-path')],
+      home: join(tmp, 'home'),
+      optRoot
+    })
+
+    expect(results).toHaveLength(1)
+    expect(results[0].path).toBe(await realpath(join(appBin, 'autopacx-opt-probe')))
+    expect(results[0].source).toBe('app-specific')
+  }, 15_000)
+
+  it('resolve sanitizes the app-specific /opt folder name like folderNameFromRepo', async () => {
+    // The /opt folder is derived with the same sanitization rule as an
+    // appFolder install (lower-case, non-[a-z0-9+._-] -> '-'), so a repo name
+    // with a space probes `<optRoot>/my-tool/bin`, not `<optRoot>/My Tool/bin`.
+    // The executable name itself keeps the raw lower-cased repo name.
+    const optRoot = join(tmp, 'opt')
+    const appBin = join(optRoot, 'my-tool', 'bin')
+    await mkdir(appBin, { recursive: true })
+    await makeExecutable(appBin, 'my tool')
+
+    const results = await resolver.resolve(app({ repoName: 'My Tool' }), {
+      pathDirs: [],
+      home: join(tmp, 'home'),
+      optRoot
+    })
+
+    expect(results).toHaveLength(1)
+    expect(results[0].path).toBe(await realpath(join(appBin, 'my tool')))
+  }, 15_000)
+
   it('resolve returns an empty list when nothing matches', async () => {
     const emptyDir = join(tmp, 'empty')
     await mkdir(emptyDir)

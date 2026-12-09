@@ -5,6 +5,7 @@ import { promises as fs } from 'node:fs'
 import * as path from 'node:path'
 import type { TrackedApp } from '@core/models/tracked-app'
 import { InstallType } from '@core/models/install-type'
+import { PACKAGE_NAME_PATTERN } from './privileged-helper'
 import { runProcess } from './process-runner'
 
 export interface InstallLocationInit {
@@ -39,6 +40,11 @@ export interface ResolveOptions {
   readonly pathDirs?: readonly string[]
   /** Overrides the real `HOME`; defaults to `process.env.HOME`. */
   readonly home?: string
+  /**
+   * Overrides the `/opt` root the app-specific probe uses; defaults to the real
+   * `/opt`. Injectable so tests can stand a temp dir in for `/opt`.
+   */
+  readonly optRoot?: string
 }
 
 /** A candidate directory a raw-binary install could target. */
@@ -89,6 +95,7 @@ export class InstallLocationResolver {
     const dirs =
       options.pathDirs ?? (process.env.PATH ?? '').split(':').filter((dir) => dir.length > 0)
     const homeDir = options.home ?? process.env.HOME
+    const optRoot = options.optRoot ?? '/opt'
 
     const results: InstallLocation[] = []
     const seen = new Set<string>()
@@ -121,6 +128,17 @@ export class InstallLocationResolver {
       const candidate = path.join(dir, name)
       if (await isExecutableFile(candidate)) {
         const loc = await this.build(candidate, 'well-known', seen)
+        if (loc !== null) results.push(loc)
+      }
+    }
+
+    // 5. Probe the app's own `/opt/<name>/bin`. `wellKnownDirs` no longer
+    //    enumerates `/opt/*/bin` (the picker must not offer unrelated vendor
+    //    trees), so the single app-specific directory is probed explicitly here.
+    for (const dir of appSpecificDirs(app, optRoot)) {
+      const candidate = path.join(dir, name)
+      if (await isExecutableFile(candidate)) {
+        const loc = await this.build(candidate, 'app-specific', seen)
         if (loc !== null) results.push(loc)
       }
     }
@@ -316,17 +334,34 @@ function isOrphanOptBin(candidate: InstallTargetSuggestion, optRoot: string): bo
 }
 
 /**
- * The app-specific `/opt/<name>/bin` directory, or none when the name is blank.
- * An appFolder app owns `/opt/<name>` itself, so there is no `bin` directory to
- * suggest (REQ-070).
+ * The app-specific `<optRoot>/<name>/bin` directory, or none when the name is
+ * blank. An appFolder app owns `/opt/<name>` itself, so there is no `bin`
+ * directory to suggest (REQ-070).
+ *
+ * The folder name is sanitized with the same rule an appFolder install uses
+ * (`folderNameFromRepo`): a raw name such as `My Tool` names `/opt/my-tool`,
+ * never a directory with a space. The raw value precedence is unchanged:
+ * packageName, then repoName, then displayName.
  */
-function appSpecificDirs(app: TrackedApp): string[] {
+function appSpecificDirs(app: TrackedApp, optRoot = '/opt'): string[] {
   if (app.installType === InstallType.appFolder) return []
   const name = [app.packageName, app.repoName, app.displayName]
     .map((value) => value?.trim() ?? '')
     .find((value) => value.length > 0)
   if (name === undefined) return []
-  return [path.join('/opt', name, 'bin')]
+  return [path.join(optRoot, sanitizeOptFolderName(name), 'bin')]
+}
+
+/**
+ * The `/opt` folder name for `name`, mirroring `folderNameFromRepo` in
+ * `app-service.ts`: lower-cased with every character outside `[a-z0-9+._-]`
+ * replaced by `-`. A result the package-name grammar still refuses (e.g. a
+ * leading `-`, or `..`) falls back to `app`.
+ */
+function sanitizeOptFolderName(name: string): string {
+  const sanitized = name.toLowerCase().replace(/[^a-z0-9+._-]/g, '-')
+  const valid = PACKAGE_NAME_PATTERN.test(sanitized) && !sanitized.includes('..')
+  return valid ? sanitized : 'app'
 }
 
 /**

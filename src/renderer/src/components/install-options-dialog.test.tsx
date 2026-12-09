@@ -312,6 +312,31 @@ describe('InstallOptionsDialog', () => {
     expect(screen.queryByText('/opt/skills-cli')).not.toBeInTheDocument()
   })
 
+  it('falls back to the repo name when the stored package name is whitespace', () => {
+    // A persisted blank package name is not a name; it must not shadow the
+    // repo name and leave the display name as the derived folder.
+    installMockApi()
+
+    renderWithProviders(
+      <InstallOptionsDialog
+        app={app({
+          installType: 'appFolder',
+          repoName: 'skills-cli',
+          packageName: '   ',
+          displayName: 'Fancy Skills Tool'
+        })}
+        busy={false}
+        binaries={['skills']}
+        onCancel={() => {}}
+        onConfirm={() => {}}
+      />
+    )
+
+    expect(screen.getByLabelText('Folder name')).toHaveValue('skills-cli')
+    expect(screen.getByText('/opt/skills-cli')).toBeInTheDocument()
+    expect(screen.queryByText('/opt/fancy-skills-tool')).not.toBeInTheDocument()
+  })
+
   it('sanitizes the prefilled folder name like the spec asks', () => {
     installMockApi()
 

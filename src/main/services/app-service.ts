@@ -77,7 +77,13 @@ function appFolderInstallOptions(
   } else if (explicitTarget) {
     folderName = storedTargetFolder(options.targetPath ?? null)
   } else {
-    folderName = folderNameFromRepo(app.packageName ?? app.repoName, app.displayName)
+    // A blank stored package name is not a name: `??` would keep it and the
+    // helper would then read the display name instead of the repo name.
+    const packageName = app.packageName?.trim() ?? ''
+    folderName = folderNameFromRepo(
+      packageName.length > 0 ? packageName : app.repoName,
+      app.displayName
+    )
   }
   if (folderName == null) return null
   const explicit =

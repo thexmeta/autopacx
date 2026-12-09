@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { constants, lstatSync, promises as fs } from 'node:fs'
+import type { Stats } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import * as path from 'node:path'
 import { Readable } from 'node:stream'
@@ -542,6 +543,19 @@ async function fileExists(candidate: string): Promise<boolean> {
     return true
   } catch {
     return false
+  }
+}
+
+/**
+ * `fs.lstat` that treats any failure as "absent", the same way {@link fileExists}
+ * does. It never follows a final symlink, so the caller inspects the entry
+ * itself rather than whatever it points at.
+ */
+async function lstatOrNull(candidate: string): Promise<Stats | null> {
+  try {
+    return await fs.lstat(candidate)
+  } catch {
+    return null
   }
 }
 
@@ -1274,11 +1288,25 @@ export class InstallerService {
    * another vendor's (or an orphan left by an earlier `/opt` default), and
    * writing into it would clobber it. Refusing here turns the helper's late,
    * generic refusal into a typed failure before anything is extracted or run
-   * privileged.
+   * privileged. The check never follows a symlink: a linked destination or a
+   * linked marker is refused outright.
    */
   private static async assertAppFolderDestinationManaged(destDir: string): Promise<void> {
-    if (!(await fileExists(destDir))) return
-    if (await fileExists(path.posix.join(destDir, APP_FOLDER_MARKER))) return
+    const destStats = await lstatOrNull(destDir)
+    if (destStats == null) return
+    // lstat never follows a final link, so this is the entry itself. A symlinked
+    // destination names some other tree — possibly root-owned, possibly carrying
+    // a copied marker — and every check below would then judge the target
+    // instead. A non-directory cannot be an installed app folder either.
+    if (destStats.isSymbolicLink() || !destStats.isDirectory()) {
+      throw new InstallFailure(
+        `Refusing to install into ${destDir}: the path is not a directory AutoPacX created. ` +
+          'Remove it or choose another name.'
+      )
+    }
+    const markerStats = await lstatOrNull(path.posix.join(destDir, APP_FOLDER_MARKER))
+    // A linked marker proves nothing about this directory, so only a real entry counts.
+    if (markerStats != null && !markerStats.isSymbolicLink()) return
     if (await InstallLocationResolver.isDirOwnedByPackage(destDir)) return
     throw new InstallFailure(
       `Refusing to install into ${destDir}: the directory already exists and was not ` +

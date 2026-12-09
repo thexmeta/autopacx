@@ -6,6 +6,7 @@ import { InstallType } from '@core/models/install-type'
 import { Release, ReleaseAsset, parseReleases } from '@core/models/release'
 import { TrackedApp } from '@core/models/tracked-app'
 import { GitHubRateLimitError, GitHubService } from './github-service'
+import type { DebugLogSink } from './debug-logger'
 import type { HttpClient, HttpRequestInit, HttpResponse } from './http'
 import { InstallerService } from './installer-service'
 
@@ -2028,5 +2029,167 @@ describe('GitHubService anon downgrade on an invalid token (T2)', () => {
 
     expect(error).toBeInstanceOf(GitHubRateLimitError)
     expect(request).toHaveBeenCalledTimes(2)
+  })
+})
+
+/**
+ * Per-request auth-state diagnostics (d2). Every load() request emits exactly
+ * one sink line naming the auth class, method, path and — when GitHub reports
+ * it — the remaining budget. The token and Authorization header must never
+ * appear: the auth class is the only credential signal the log carries.
+ */
+describe('GitHubService per-request auth-state logging (d2)', () => {
+  function collectLogs(): { logs: string[]; debugLog: DebugLogSink } {
+    const logs: string[] = []
+    const debugLog: DebugLogSink = (_category, message, data) => {
+      logs.push(data == null ? message : `${message} | ${JSON.stringify(data)}`)
+    }
+    return { logs, debugLog }
+  }
+
+  it('logs auth=anon with the method and path for an unauthenticated success', async () => {
+    const { logs, debugLog } = collectLogs()
+    const { client } = stubHttp(
+      async (url): Promise<HttpResponse> => ({
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ full_name: 'o/r' }),
+        url
+      })
+    )
+    const service = new GitHubService({
+      httpClient: client,
+      debugLog,
+      getSettings: async () => ({})
+    })
+
+    await service.getRepository('o', 'r')
+
+    expect(logs).toHaveLength(1)
+    expect(logs[0]).toContain('auth=anon')
+    expect(logs[0]).toContain('method=GET')
+    expect(logs[0]).toContain('path=/repos/o/r')
+  })
+
+  it('logs auth=auth and the x-ratelimit-remaining header when the response carries it', async () => {
+    const { logs, debugLog } = collectLogs()
+    const { client } = stubHttp(
+      async (url): Promise<HttpResponse> => ({
+        status: 200,
+        headers: { 'x-ratelimit-remaining': '57' },
+        body: JSON.stringify({ full_name: 'o/r' }),
+        url
+      })
+    )
+    const service = new GitHubService({
+      httpClient: client,
+      debugLog,
+      getSettings: async () => ({ github_token: '[REDACTED]' })
+    })
+
+    await service.getRepository('o', 'r')
+
+    expect(logs).toHaveLength(1)
+    expect(logs[0]).toContain('auth=auth')
+    expect(logs[0]).toContain('x-ratelimit-remaining=57')
+  })
+
+  it('omits x-ratelimit-remaining when the response has no such header', async () => {
+    const { logs, debugLog } = collectLogs()
+    const { client } = stubHttp(
+      async (url): Promise<HttpResponse> => ({
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ full_name: 'o/r' }),
+        url
+      })
+    )
+    const service = new GitHubService({
+      httpClient: client,
+      debugLog,
+      getSettings: async () => ({})
+    })
+
+    await service.getRepository('o', 'r')
+
+    // Control: the line exists, so the absence check below is non-vacuous.
+    expect(logs).toHaveLength(1)
+    expect(logs[0]).not.toContain('x-ratelimit-remaining')
+  })
+
+  it('never writes the token or Authorization header into the log line', async () => {
+    const { logs, debugLog } = collectLogs()
+    const { client } = stubHttp(
+      async (url): Promise<HttpResponse> => ({
+        status: 200,
+        headers: { 'x-ratelimit-remaining': '4999' },
+        body: JSON.stringify({ full_name: 'o/r' }),
+        url
+      })
+    )
+    const service = new GitHubService({
+      httpClient: client,
+      debugLog,
+      getSettings: async () => ({ github_token: 'test-token-d2' })
+    })
+
+    await service.getRepository('o', 'r')
+
+    // Control: the line was emitted, so the negative assertions are non-vacuous.
+    expect(logs).toHaveLength(1)
+    const corpus = logs.join('\n')
+    expect(corpus).not.toContain('test-token-d2')
+    expect(corpus).not.toContain('Authorization')
+    expect(corpus).not.toContain('Bearer')
+  })
+
+  it('logs the authenticated 429 line before throwing the typed rate-limit error', async () => {
+    const { logs, debugLog } = collectLogs()
+    const { client } = stubHttp(
+      async (url): Promise<HttpResponse> => ({
+        status: 429,
+        headers: { 'x-ratelimit-remaining': '0' },
+        body: JSON.stringify({ message: 'API rate limit exceeded' }),
+        url
+      })
+    )
+    const service = new GitHubService({
+      httpClient: client,
+      debugLog,
+      maxRetries: 0,
+      getSettings: async () => ({ github_token: '[REDACTED]' })
+    })
+
+    const error = await service.getRepository('o', 'r').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    expect(logs).toHaveLength(1)
+    expect(logs[0]).toContain('auth=auth')
+    expect(logs[0]).toContain('path=/repos/o/r')
+    expect(logs[0]).toContain('x-ratelimit-remaining=0')
+  })
+
+  it('logs the anon fail-fast line before throwing on a 403', async () => {
+    const { logs, debugLog } = collectLogs()
+    const { client } = stubHttp(
+      async (url): Promise<HttpResponse> => ({
+        status: 403,
+        headers: { 'x-ratelimit-remaining': '0' },
+        body: JSON.stringify({ message: 'API rate limit exceeded' }),
+        url
+      })
+    )
+    const service = new GitHubService({
+      httpClient: client,
+      debugLog,
+      getSettings: async () => ({})
+    })
+
+    const error = await service.getRepository('o', 'r').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    expect(logs).toHaveLength(1)
+    expect(logs[0]).toContain('auth=anon')
+    expect(logs[0]).toContain('x-ratelimit-remaining=0')
   })
 })

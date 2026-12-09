@@ -848,6 +848,9 @@ export class GitHubService {
     let attempt = 0
     for (;;) {
       const response = await this.send(url, options, activeToken, stateKey, stale, initialResource)
+      // One line per transport request: the auth class and response headers are
+      // the only credential signal logged, never the token itself.
+      this.logRequest(url, stateKey, response)
       // GitHub names the bucket a response was charged to; the 403 path and the
       // 304 accounting must use it rather than the request's own kind.
       const chargedResource = resourceFromHeader(response.headers)
@@ -965,6 +968,24 @@ export class GitHubService {
       return response
     }
     return options.search ? critical() : this.withCoreSlot(critical)
+  }
+
+  /**
+   * Emits one debug line per transport request with the auth state, method,
+   * path, response status and — when GitHub reports it — the remaining budget.
+   * It reads only the request class and response headers, so the token and the
+   * Authorization header can never reach the log.
+   */
+  private logRequest(url: string, stateKey: AuthState, response: HttpResponse): void {
+    const remaining = integerHeader(response.headers, 'x-ratelimit-remaining')
+    const fields = [
+      `auth=${stateKey}`,
+      'method=GET',
+      `path=${urlPath(url)}`,
+      `status=${response.status}`
+    ]
+    if (remaining != null) fields.push(`x-ratelimit-remaining=${remaining}`)
+    void this.debugLog('GitHubService', `GitHub request ${fields.join(' ')}`)
   }
 
   /**
