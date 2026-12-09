@@ -18,6 +18,8 @@ import { APP_FOLDER_MARKER, AUTOPACX_HELPER_PATH, PACKAGE_NAME_PATTERN } from '.
 import type { HelperVerb } from './privileged-helper'
 import { acquireProcessSlot, runProcess } from './process-runner'
 import type { ProcessResult } from './process-runner'
+import { aptQueue as defaultAptQueue, runWithAptLockRetry } from './apt-queue'
+import type { AptLockRetryDelay, AptQueue } from './apt-queue'
 import { createProxyDispatcher, withDispatcher } from './proxy-dispatcher'
 import type { Dispatcher } from 'undici'
 
@@ -288,6 +290,17 @@ export interface InstallerServiceOptions {
    * a test can stage a pre-existing destination tree without root.
    */
   readonly appFolderRoot?: string
+  /**
+   * Serialises the deb/apt critical sections; defaults to the process-wide
+   * shared queue so a deb install and a pacstall install never race on the dpkg
+   * lock. Injectable so tests control timing without the shared instance.
+   */
+  readonly aptQueue?: AptQueue
+  /**
+   * Waits between apt/dpkg-lock retries; injectable so tests run instantly.
+   * Defaults to a real timer.
+   */
+  readonly aptLockRetryDelay?: AptLockRetryDelay
 }
 
 /** Records the bytes of a file as they were downloaded, for a TOCTOU re-check. */
@@ -731,6 +744,8 @@ export class InstallerService {
   private readonly debugLog: DebugLog
   private readonly spawnDetached: DetachedSpawner
   private readonly launchExitGraceMs: number
+  private readonly aptQueue: AptQueue
+  private readonly aptLockRetryDelay: AptLockRetryDelay | undefined
 
   /**
    * Bytes of every file this instance downloaded, keyed by absolute path, so
@@ -755,6 +770,8 @@ export class InstallerService {
     this.privilegedHelperPath = options.privilegedHelperPath ?? AUTOPACX_HELPER_PATH
     this.helperInstalled = options.helperInstalled ?? (() => fileExists(this.privilegedHelperPath))
     this.appFolderRoot = options.appFolderRoot ?? '/opt'
+    this.aptQueue = options.aptQueue ?? defaultAptQueue
+    this.aptLockRetryDelay = options.aptLockRetryDelay
   }
 
   private async log(
@@ -1014,7 +1031,7 @@ export class InstallerService {
         // relative "./<basename>" path never resolves and apt-get fails with
         // "E: Unsupported file ./<name>.deb given on commandline" (exit 100).
         await this.verifyDownloadUnchanged(filePath)
-        await this.runPrivileged('apt-install', [filePath])
+        await this.runQueuedApt('apt-install', [filePath])
         await this.deleteTempDownload(filePath)
         // The package's own payload is the only trustworthy source for how to
         // launch it: the command recorded at add time is a guess from the repo
@@ -1669,7 +1686,7 @@ export class InstallerService {
       const filePath = app.launchCommand
       if (await fileExists(filePath)) await fs.rm(filePath, { force: true })
     } else if (type === InstallType.deb && app.packageName != null) {
-      await this.runPrivileged('dpkg-remove', [app.packageName])
+      await this.runQueuedApt('dpkg-remove', [app.packageName])
     } else if (type === InstallType.rpm && app.packageName != null) {
       await this.runPrivileged('rpm-remove', [app.packageName])
     } else if (type === InstallType.flatpak) {
@@ -1710,7 +1727,7 @@ export class InstallerService {
 
   async uninstallDebPackage(pkg: TrackedDebPackage): Promise<void> {
     if (pkg.packageName != null) {
-      await this.runPrivileged('dpkg-remove', [pkg.packageName])
+      await this.runQueuedApt('dpkg-remove', [pkg.packageName])
     } else {
       throw new Error('Uninstall not supported for this package (missing package name)')
     }
@@ -2331,12 +2348,32 @@ export class InstallerService {
   // --- privileged execution -------------------------------------------------
 
   /**
+   * Runs one deb/apt helper verb while holding the shared apt queue.
+   *
+   * The deb verbs all contend on the machine-wide dpkg lock-frontend, so they
+   * are serialised through the same queue the pacstall service uses. The slot is
+   * acquired and released per call: an auto-update batch that installs several
+   * packages takes the slot once per package, never across the whole batch. A
+   * waiter behind a long install fails with a retryable {@link AptQueueTimeoutError}.
+   * `runPrivileged`'s apt-lock retry runs inside this slot, so no other package
+   * operation can interleave between its attempts.
+   */
+  private runQueuedApt(verb: HelperVerb, args: readonly string[]): Promise<void> {
+    return this.aptQueue.run(() => this.runPrivileged(verb, args))
+  }
+
+  /**
    * Runs one helper verb as root.
    *
    * The argv is always `pkexec <helper> <verb> <args...>`; `pkexec` is never
    * asked to run a shell, `cp`, `rm` or a package manager directly. If the
    * helper is not installed (dev/unpackaged run) this fails with a clear error
    * instead of falling back to a generic root command.
+   *
+   * A failure that names the apt/dpkg lock (`Could not get lock` or
+   * `lock-frontend`) is retried after [2,4,8,8]s. The queued deb verbs call
+   * this from inside `aptQueue.run`, so those retries hold the slot for their
+   * whole backoff; a non-lock failure is never retried.
    */
   private async runPrivileged(
     verb: HelperVerb,
@@ -2360,7 +2397,17 @@ export class InstallerService {
 
     let result: ProcessResult
     try {
-      result = await this.privilegedProcessRunner('pkexec', [helper, verb, ...args], options)
+      result = await runWithAptLockRetry(
+        () => this.privilegedProcessRunner('pkexec', [helper, verb, ...args], options),
+        {
+          delay: this.aptLockRetryDelay,
+          onRetry: ({ attempt, waitMs }) =>
+            this.log(
+              'InstallerService',
+              `apt/dpkg lock busy; retry ${attempt} in ${waitMs} ms: ${printable}`
+            )
+        }
+      )
     } catch (error) {
       await this.log('InstallerService', `Failed to run privileged command: ${errorMessage(error)}`)
       throw new Error(`Failed to run privileged command: ${errorMessage(error)}`, { cause: error })

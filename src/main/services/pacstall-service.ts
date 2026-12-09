@@ -13,6 +13,8 @@ import { runProcess as defaultRunProcess, spawnInProcessSlot } from './process-r
 import type { ProcessResult, ProcessRunner } from './process-runner'
 import { defaultPrivilegedProcessRunner } from './installer-service'
 import type { AppSupportDirectory, DebugLog, PrivilegedProcessRunner } from './installer-service'
+import { aptQueue as defaultAptQueue, runWithAptLockRetry } from './apt-queue'
+import type { AptLockRetryDelay, AptQueue } from './apt-queue'
 import { PacstallRegistry } from './pacstall-registry'
 import type { PacstallRegistryLike } from './pacstall-registry'
 
@@ -99,6 +101,17 @@ export interface PacstallServiceOptions {
    * omitted only by callers that never run a reconcile pass.
    */
   readonly repository?: PacstallTrackedRepositoryLike
+  /**
+   * Serialises the pacstall verbs against the same dpkg lock the deb paths
+   * queue on; defaults to the process-wide shared queue. Injectable so tests
+   * control timing without the shared instance.
+   */
+  readonly aptQueue?: AptQueue
+  /**
+   * Waits between apt/dpkg-lock retries; injectable so tests run instantly.
+   * Defaults to a real timer.
+   */
+  readonly aptLockRetryDelay?: AptLockRetryDelay
 }
 
 function errorMessage(error: unknown): string {
@@ -184,6 +197,8 @@ export class PacstallService {
   private readonly metadataDirectory: string
   private readonly launchDetached: (command: string) => Promise<void>
   private readonly repository: PacstallTrackedRepositoryLike | null
+  private readonly aptQueue: AptQueue
+  private readonly aptLockRetryDelay: AptLockRetryDelay | undefined
 
   constructor(options: PacstallServiceOptions = {}) {
     this.registry =
@@ -197,6 +212,8 @@ export class PacstallService {
     this.metadataDirectory = options.metadataDirectory ?? PACSTALL_METADATA_DIR
     this.launchDetached = options.launchDetached ?? defaultLaunchDetached
     this.repository = options.repository ?? null
+    this.aptQueue = options.aptQueue ?? defaultAptQueue
+    this.aptLockRetryDelay = options.aptLockRetryDelay
   }
 
   private async log(
@@ -219,24 +236,24 @@ export class PacstallService {
   /** Installs `name` through the helper's `pacstall-install` verb. */
   async install(name: string): Promise<void> {
     this.assertValidName(name)
-    await this.runPrivileged('pacstall-install', [name])
+    await this.runQueuedPrivileged('pacstall-install', [name])
   }
 
   /** Removes `name` through the helper's `pacstall-remove` verb. */
   async remove(name: string): Promise<void> {
     this.assertValidName(name)
-    await this.runPrivileged('pacstall-remove', [name])
+    await this.runQueuedPrivileged('pacstall-remove', [name])
   }
 
   /** Upgrades `name` through the helper's `pacstall-upgrade` verb. */
   async upgrade(name: string): Promise<void> {
     this.assertValidName(name)
-    await this.runPrivileged('pacstall-upgrade', [name])
+    await this.runQueuedPrivileged('pacstall-upgrade', [name])
   }
 
   /** Upgrades every package through the helper's `pacstall-upgrade-all` verb. */
   async upgradeAll(): Promise<void> {
-    await this.runPrivileged('pacstall-upgrade-all', [])
+    await this.runQueuedPrivileged('pacstall-upgrade-all', [])
   }
 
   /**
@@ -396,9 +413,25 @@ export class PacstallService {
   }
 
   /**
+   * Runs one pacstall helper verb while holding the shared apt queue.
+   *
+   * pacstall drives apt/dpkg underneath, so its verbs contend on the same
+   * machine-wide dpkg lock the deb paths queue on. The slot is acquired and
+   * released per call, so a batch of package operations takes it once per item.
+   */
+  private runQueuedPrivileged(verb: HelperVerb, args: readonly string[]): Promise<void> {
+    return this.aptQueue.run(() => this.runPrivileged(verb, args))
+  }
+
+  /**
    * Runs one helper verb as root. Mirrors `InstallerService.runPrivileged`:
    * the argv is `pkexec <helper> <verb> <args...>` (never a shell string), the
    * helper must be installed, and a non-zero exit is surfaced with both streams.
+   *
+   * A failure that names the apt/dpkg lock (`Could not get lock` or
+   * `lock-frontend`) is retried after [2,4,8,8]s. It is always invoked from
+   * `runQueuedPrivileged`, so the retries hold the queue slot for their whole
+   * backoff; a non-lock failure is never retried.
    */
   private async runPrivileged(verb: HelperVerb, args: readonly string[]): Promise<void> {
     const helper = this.privilegedHelperPath
@@ -415,7 +448,17 @@ export class PacstallService {
 
     let result: ProcessResult
     try {
-      result = await this.privilegedProcessRunner('pkexec', [helper, verb, ...args])
+      result = await runWithAptLockRetry(
+        () => this.privilegedProcessRunner('pkexec', [helper, verb, ...args]),
+        {
+          delay: this.aptLockRetryDelay,
+          onRetry: ({ attempt, waitMs }) =>
+            this.log(
+              'PacstallService',
+              `apt/dpkg lock busy; retry ${attempt} in ${waitMs} ms: ${printable}`
+            )
+        }
+      )
     } catch (error) {
       await this.log('PacstallService', `Failed to run privileged command: ${errorMessage(error)}`)
       throw new Error(`Failed to run privileged command: ${errorMessage(error)}`, { cause: error })

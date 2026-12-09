@@ -31,6 +31,7 @@ import {
   isRetryableFetchError
 } from './installer-service'
 import { APP_FOLDER_MARKER, AUTOPACX_HELPER_PATH } from './privileged-helper'
+import { AptQueueTimeoutError, FifoAptQueue } from './apt-queue'
 import type {
   DetachedProcess,
   DetachedSpawner,
@@ -611,7 +612,9 @@ describe('InstallerService.installPackage appFolder managed destination', () => 
     await mkdir(destDir)
     await writeFile(join(destDir, APP_FOLDER_MARKER), '')
 
-    const result = await service.installPackage(archive, InstallType.appFolder, { folderName: 'mine' })
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'mine'
+    })
 
     expect(result.launchCommand).toBe(`${destDir}/bin/app`)
     expect(recorded).toHaveLength(1)
@@ -1180,7 +1183,13 @@ describe('InstallerService.downloadFile retry and backoff', () => {
     async function* generate(): AsyncGenerator<Uint8Array> {
       yield body
     }
-    return { statusCode, headers: {}, contentLength: body.length, isRedirect: false, stream: generate() }
+    return {
+      statusCode,
+      headers: {},
+      contentLength: body.length,
+      isRedirect: false,
+      stream: generate()
+    }
   }
 
   function retryableError(): Error {
@@ -1188,9 +1197,10 @@ describe('InstallerService.downloadFile retry and backoff', () => {
   }
 
   /** A client whose n-th send is decided by `outcomes`; records every call. */
-  function scriptedClient(
-    outcomes: Array<Error | DownloadStreamedResponse>
-  ): { client: DownloadHttpClient; send: Mock } {
+  function scriptedClient(outcomes: Array<Error | DownloadStreamedResponse>): {
+    client: DownloadHttpClient
+    send: Mock
+  } {
     let index = 0
     const send = vi.fn(async () => {
       const outcome = outcomes[Math.min(index, outcomes.length - 1)]
@@ -1499,9 +1509,7 @@ describe('InstallerService.downloadFile client release', () => {
   }
 
   /** A close-recording client whose send is decided by `outcomes`. */
-  function closingClient(
-    send: Mock
-  ): { client: DownloadHttpClient; send: Mock } {
+  function closingClient(send: Mock): { client: DownloadHttpClient; send: Mock } {
     return { client: { send, close }, send }
   }
 
@@ -2937,5 +2945,464 @@ describe('InstallerService detached launch', () => {
     // be wrapped a second time into "Could not launch MyTool: Could not launch ...".
     expect(failure?.message).toBe('Could not launch MyTool: spawn cherry-studio ENOENT')
     expect(failure?.message.match(/Could not launch/g)).toHaveLength(1)
+  })
+})
+
+describe('InstallerService apt queue', () => {
+  let tmp: string
+  let service: InstallerService
+  let queue: FifoAptQueue
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-apt-queue-'))
+    queue = new FifoAptQueue()
+    service = new InstallerService({
+      aptQueue: queue,
+      appSupportDirectory: async () => join(tmp, 'appdata'),
+      helperInstalled: async () => true
+    })
+  })
+
+  afterEach(async () => {
+    await rm(tmp, { recursive: true, force: true })
+  })
+
+  function ok(): { exitCode: number; stdout: string; stderr: string } {
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+
+  function debApp(name: string): TrackedApp {
+    return new TrackedApp({
+      repoOwner: 'owner',
+      repoName: 'repo',
+      displayName: name,
+      installType: InstallType.deb,
+      packageName: name,
+      createdAt: new Date('2026-01-01T00:00:00Z')
+    })
+  }
+
+  function debPackage(name: string): TrackedDebPackage {
+    return new TrackedDebPackage({
+      name,
+      packageUrl: `https://example.test/${name}.deb`,
+      packageName: name,
+      createdAt: new Date('2026-01-01T00:00:00Z')
+    })
+  }
+
+  function tick(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve))
+  }
+
+  it('acquires the shared queue for deb install, deb uninstall, and uninstallDebPackage', async () => {
+    const runSpy = vi.spyOn(queue, 'run')
+    service.privilegedProcessRunner = async () => ok()
+
+    // Deb install: the dpkg-deb metadata probe fails harmlessly on a fake file,
+    // then the apt-install call is the serialised critical section.
+    const downloads = join(tmp, 'downloads')
+    await mkdir(downloads, { recursive: true })
+    const deb = join(downloads, 'cliptoo_1.0_amd64.deb')
+    await writeFile(deb, 'not-really-a-deb')
+    await service.installPackage(deb, InstallType.deb)
+
+    await service.uninstallPackage(debApp('cliptoo'))
+    await service.uninstallDebPackage(debPackage('cliptoo-extra'))
+
+    // One acquisition per operation: the slot is taken per item, never held
+    // across a batch.
+    expect(runSpy).toHaveBeenCalledTimes(3)
+  }, 20_000)
+
+  it('serialises two deb uninstalls so the second does not start before the first finishes', async () => {
+    const recorded: string[][] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let firstCall = true
+    service.privilegedProcessRunner = async (executable, args) => {
+      recorded.push([executable, ...args])
+      if (firstCall) {
+        firstCall = false
+        await firstGate
+      }
+      return ok()
+    }
+
+    const first = service.uninstallPackage(debApp('one'))
+    const second = service.uninstallPackage(debApp('two'))
+
+    await tick()
+    // The second uninstall has not reached pkexec while the first holds the slot.
+    expect(recorded).toHaveLength(1)
+    expect(recorded[0]?.[3]).toBe('one')
+
+    releaseFirst()
+    await Promise.all([first, second])
+    expect(recorded.map((call) => call[3])).toEqual(['one', 'two'])
+  })
+
+  it('fails a waiter behind a long install with a retryable "queued behind long install" error', async () => {
+    const timedQueue = new FifoAptQueue({ waitCapMs: 100 })
+    service = new InstallerService({
+      aptQueue: timedQueue,
+      appSupportDirectory: async () => join(tmp, 'appdata'),
+      helperInstalled: async () => true
+    })
+
+    let releaseFirst!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    service.privilegedProcessRunner = async () => {
+      await gate
+      return ok()
+    }
+
+    const first = service.uninstallPackage(debApp('one'))
+    await tick()
+
+    const caught = await service.uninstallPackage(debApp('two')).then(
+      () => null,
+      (error: unknown) => error
+    )
+
+    expect(caught).toBeInstanceOf(AptQueueTimeoutError)
+    const timeout = caught as AptQueueTimeoutError
+    // Retryable, not a permanent failure.
+    expect(timeout.retryable).toBe(true)
+    expect(timeout.message).toContain('queued behind long install')
+
+    releaseFirst()
+    await first
+  }, 20_000)
+
+  it('releases the queue when a privileged call is killed, so the next uninstall proceeds', async () => {
+    let calls = 0
+    service.privilegedProcessRunner = async () => {
+      calls += 1
+      // A killed helper closes with no code; the runner surfaces exit code -1.
+      if (calls === 1) return { exitCode: -1, stdout: '', stderr: 'killed' }
+      return ok()
+    }
+
+    await expect(service.uninstallPackage(debApp('one'))).rejects.toThrow('exit code -1')
+    // The lease was released in `finally`; the queue is not wedged.
+    await expect(service.uninstallPackage(debApp('two'))).resolves.toBeUndefined()
+    expect(calls).toBe(2)
+  })
+})
+
+describe('InstallerService concurrent install serialisation', () => {
+  let tmp: string
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-concurrent-install-'))
+  })
+
+  afterEach(async () => {
+    vi.useRealTimers()
+    await rm(tmp, { recursive: true, force: true })
+  })
+
+  /** A promise plus the externally controlled resolution of that promise. */
+  function deferred<T = void>(): {
+    readonly promise: Promise<T>
+    readonly resolve: (value: T) => void
+  } {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>((res) => {
+      resolve = res
+    })
+    return { promise, resolve }
+  }
+
+  function ok(): { exitCode: number; stdout: string; stderr: string } {
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+
+  /**
+   * Builds the real installer over `queue`. The apt-lock retry delay is a
+   * no-op so a broken serialisation surfaces its lock failure immediately
+   * instead of waiting out the production [2,4,8,8]s backoff.
+   */
+  function makeService(queue: FifoAptQueue): InstallerService {
+    return new InstallerService({
+      aptQueue: queue,
+      aptLockRetryDelay: async () => {},
+      appSupportDirectory: async () => join(tmp, 'appdata'),
+      helperInstalled: async () => true
+    })
+  }
+
+  /** Stages a fake deb under the downloads dir so a deb install can run. */
+  async function stageDeb(name: string): Promise<string> {
+    const downloads = join(tmp, 'downloads')
+    await mkdir(downloads, { recursive: true })
+    const file = join(downloads, name)
+    await writeFile(file, 'not-really-a-deb')
+    return file
+  }
+
+  it('starts the second install only after the first resolves, so no dpkg lock error surfaces', async () => {
+    // The second install can only be known to be waiting because the queue's
+    // `onWait` observer fires synchronously when it is enqueued — no timers.
+    const secondQueued = deferred<void>()
+    const queue = new FifoAptQueue({ onWait: () => secondQueued.resolve() })
+    const service = makeService(queue)
+
+    const firstStarted = deferred<void>()
+    const releaseFirst = deferred<void>()
+    const recorded: string[] = []
+    const lockErrors: string[] = []
+    let inFlight = 0
+    let maxInFlight = 0
+    let firstRunner = true
+
+    service.privilegedProcessRunner = async (_executable, args) => {
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      const file = String(args[args.length - 1])
+      recorded.push(file)
+      try {
+        if (firstRunner) {
+          firstRunner = false
+          firstStarted.resolve()
+          await releaseFirst.promise
+        }
+        // A real overlap is exactly what produces the dpkg lock error; model it
+        // so a queue that let the second run early fails this test.
+        if (inFlight > 1) {
+          lockErrors.push(file)
+          return {
+            exitCode: 100,
+            stdout: 'E: Could not get lock /var/lib/dpkg/lock-frontend',
+            stderr: ''
+          }
+        }
+        return ok()
+      } finally {
+        inFlight -= 1
+      }
+    }
+
+    const firstDeb = await stageDeb('first_1.0_amd64.deb')
+    const secondDeb = await stageDeb('second_1.0_amd64.deb')
+
+    let firstSettled = false
+    const firstInstall = service.installPackage(firstDeb, InstallType.deb).finally(() => {
+      firstSettled = true
+    })
+    await firstStarted.promise
+
+    const secondInstall = service.installPackage(secondDeb, InstallType.deb)
+    // The barrier: the second install has reached `acquire` and is queued.
+    await secondQueued.promise
+
+    // Criterion 2: the first is still running, so the second's privileged
+    // command must not have been invoked yet.
+    expect(firstSettled).toBe(false)
+    expect(recorded).toEqual([firstDeb])
+
+    releaseFirst.resolve()
+    await expect(firstInstall).resolves.toBeDefined()
+    await expect(secondInstall).resolves.toBeDefined()
+
+    // Criterion 1: strictly first-then-second, never overlapping.
+    expect(recorded).toEqual([firstDeb, secondDeb])
+    expect(maxInFlight).toBe(1)
+    // Criterion 3: the queue absorbed both, so no lock failure was ever produced.
+    expect(lockErrors).toEqual([])
+  }, 20_000)
+
+  it('advances to the next waiter when the first waiter times out, so the queue is not wedged', async () => {
+    vi.useFakeTimers()
+    const queue = new FifoAptQueue({ waitCapMs: 200 })
+    const service = makeService(queue)
+
+    const releaseHolder = deferred<void>()
+    const ran: string[] = []
+    let calls = 0
+    service.privilegedProcessRunner = async (_executable, args) => {
+      calls += 1
+      ran.push(String(args[args.length - 1]))
+      if (calls === 1) await releaseHolder.promise
+      return ok()
+    }
+
+    function debApp(name: string): TrackedApp {
+      return new TrackedApp({
+        repoOwner: 'owner',
+        repoName: 'repo',
+        displayName: name,
+        installType: InstallType.deb,
+        packageName: name,
+        createdAt: new Date('2026-01-01T00:00:00Z')
+      })
+    }
+
+    const holder = service.uninstallPackage(debApp('holder'))
+    // Drain microtasks so the holder is inside its privileged call, holding the slot.
+    await vi.advanceTimersByTimeAsync(0)
+    expect(ran).toEqual(['holder'])
+
+    // The first waiter queues at t=0 with a 200 ms cap.
+    const firstWaiter = service
+      .uninstallPackage(debApp('waiter-one'))
+      .then(() => null, (error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(0)
+
+    // The second waiter arrives at t=100 ms, so its own deadline is t=300 ms.
+    await vi.advanceTimersByTimeAsync(100)
+    let secondWaiterRan = false
+    const secondWaiter = service.uninstallPackage(debApp('waiter-two')).then(() => {
+      secondWaiterRan = true
+    })
+    await vi.advanceTimersByTimeAsync(0)
+
+    // t=200 ms: only the first waiter's cap elapses.
+    await vi.advanceTimersByTimeAsync(100)
+    expect(await firstWaiter).toBeInstanceOf(AptQueueTimeoutError)
+    expect(secondWaiterRan).toBe(false)
+    expect(ran).toEqual(['holder'])
+
+    // Releasing the holder must skip the expired waiter and grant the second.
+    releaseHolder.resolve()
+    await holder
+    await secondWaiter
+    expect(secondWaiterRan).toBe(true)
+    expect(ran).toEqual(['holder', 'waiter-two'])
+  }, 20_000)
+})
+
+describe('InstallerService apt lock retry', () => {
+  let tmp: string
+  let queue: FifoAptQueue
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-apt-lock-retry-'))
+    queue = new FifoAptQueue()
+  })
+
+  afterEach(async () => {
+    await rm(tmp, { recursive: true, force: true })
+  })
+
+  function ok(): { exitCode: number; stdout: string; stderr: string } {
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+
+  function debApp(name: string): TrackedApp {
+    return new TrackedApp({
+      repoOwner: 'owner',
+      repoName: 'repo',
+      displayName: name,
+      installType: InstallType.deb,
+      packageName: name,
+      createdAt: new Date('2026-01-01T00:00:00Z')
+    })
+  }
+
+  /**
+   * A service whose retry delay only records the requested wait, so the whole
+   * [2,4,8,8]s schedule runs instantly and is observable in the test.
+   */
+  function makeService(waits: number[]): InstallerService {
+    return new InstallerService({
+      aptQueue: queue,
+      aptLockRetryDelay: async (ms) => {
+        waits.push(ms)
+      },
+      appSupportDirectory: async () => join(tmp, 'appdata'),
+      helperInstalled: async () => true
+    })
+  }
+
+  it('retries a dpkg lock failure with waits [2,4,8,8]s and succeeds on the fifth attempt', async () => {
+    const waits: number[] = []
+    const service = makeService(waits)
+    let calls = 0
+    service.privilegedProcessRunner = async () => {
+      calls += 1
+      if (calls < 5) {
+        return {
+          exitCode: 100,
+          stdout:
+            'E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4242 (apt-get)',
+          stderr: 'E: Unable to acquire the dpkg frontend lock'
+        }
+      }
+      return ok()
+    }
+
+    await expect(service.uninstallPackage(debApp('one'))).resolves.toBeUndefined()
+
+    // Five attempts total: the first try plus one per injected wait.
+    expect(calls).toBe(5)
+    // The fixed schedule is handed to the injected delay, so the test runs instantly.
+    expect(waits).toEqual([2_000, 4_000, 8_000, 8_000])
+  })
+
+  it('gives up after four retries within the 30 s budget when the lock never frees', async () => {
+    const waits: number[] = []
+    const service = makeService(waits)
+    let calls = 0
+    service.privilegedProcessRunner = async () => {
+      calls += 1
+      return {
+        exitCode: 100,
+        stdout: '',
+        stderr: 'E: Could not get lock /var/lib/dpkg/lock-frontend'
+      }
+    }
+
+    await expect(service.uninstallPackage(debApp('one'))).rejects.toThrow(/exit code 100/)
+
+    expect(calls).toBe(5)
+    expect(waits).toEqual([2_000, 4_000, 8_000, 8_000])
+    expect(waits.reduce((sum, ms) => sum + ms, 0)).toBeLessThanOrEqual(30_000)
+  })
+
+  it('does not retry a non-lock failure, even on the exit code apt uses for lock errors', async () => {
+    const waits: number[] = []
+    const service = makeService(waits)
+    let calls = 0
+    service.privilegedProcessRunner = async () => {
+      calls += 1
+      return { exitCode: 100, stdout: '', stderr: 'E: Unable to locate package nope' }
+    }
+
+    await expect(service.uninstallPackage(debApp('one'))).rejects.toThrow(
+      /Unable to locate package nope/
+    )
+    expect(calls).toBe(1)
+    expect(waits).toEqual([])
+  })
+
+  it('retries inside the held queue slot, acquiring it exactly once', async () => {
+    const waits: number[] = []
+    const service = makeService(waits)
+    const runSpy = vi.spyOn(queue, 'run')
+    let calls = 0
+    service.privilegedProcessRunner = async () => {
+      calls += 1
+      if (calls === 1) {
+        return {
+          exitCode: 100,
+          stdout: '',
+          stderr: 'E: Could not get lock /var/lib/dpkg/lock-frontend'
+        }
+      }
+      return ok()
+    }
+
+    await service.uninstallPackage(debApp('one'))
+
+    expect(calls).toBe(2)
+    // ONE slot covers the retry: the lock is re-attempted while the queue is
+    // still held, so no other package operation can slip in between attempts.
+    expect(runSpy).toHaveBeenCalledTimes(1)
   })
 })

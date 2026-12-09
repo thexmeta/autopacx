@@ -223,8 +223,47 @@ describe('SettingsSheet', () => {
 
     renderWithProviders(<SettingsSheet open onClose={() => {}} />)
 
-    expect(await screen.findByText(/No GitHub token configured/)).toBeInTheDocument()
+    expect(await screen.findByText(/requests are anonymous/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Clear token' })).toBeNull()
+  })
+
+  it('warns that requests are anonymous when no usable token is configured', async () => {
+    installMockApi({
+      getSettings: vi.fn().mockResolvedValue({ hasGithubToken: false }),
+      hasGithubToken: vi.fn().mockResolvedValue(false)
+    })
+
+    renderWithProviders(<SettingsSheet open onClose={() => {}} />)
+
+    expect(
+      await screen.findByText(
+        'GitHub requests are anonymous — add a token, or re-save it if the OS keyring changed.'
+      )
+    ).toBeInTheDocument()
+  })
+
+  it('keeps Clear token reachable when a stored ciphertext cannot be decrypted', async () => {
+    const setGithubToken = vi.fn().mockResolvedValue(undefined)
+    installMockApi({
+      // The keyring changed, so hasToken is false though the ciphertext is
+      // still on disk; the sheet must let the user clear it instead of
+      // stranding an undecryptable token.
+      getSettings: vi.fn().mockResolvedValue({
+        hasGithubToken: false,
+        hasStoredGithubToken: true
+      }),
+      hasGithubToken: vi.fn().mockResolvedValue(false),
+      setGithubToken
+    })
+
+    renderWithProviders(<SettingsSheet open onClose={() => {}} />)
+
+    expect(await screen.findByText(/requests are anonymous/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Clear token' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Clear GitHub token' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Clear token' }))
+
+    await waitFor(() => expect(setGithubToken).toHaveBeenCalledWith(''))
   })
 
   it('clears a stored token via setGithubToken(""), flips the indicator off and never renders the value', async () => {
@@ -256,7 +295,7 @@ describe('SettingsSheet', () => {
 
     // The indicator flips off once the previously-stored token is gone.
     expect(
-      await screen.findByText(/No GitHub token configured/)
+      await screen.findByText(/requests are anonymous/)
     ).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Clear token' })).toBeNull()
     // Still write-only after the clear, and the stored value was never shown.

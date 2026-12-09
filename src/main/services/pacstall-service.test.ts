@@ -9,6 +9,7 @@ import { parseSrcInfo } from '@core/index'
 import type { PacstallPackageInfo } from '@core/index'
 import { TrackedPacstallPackage } from '@core/models/tracked-pacstall-package'
 import { AUTOPACX_HELPER_PATH } from './privileged-helper'
+import { FifoAptQueue } from './apt-queue'
 import type { ProcessResult, ProcessRunner } from './process-runner'
 import type { PacstallRegistryLike } from './pacstall-registry'
 import { PacstallService, RECONCILE_CONCURRENCY } from './pacstall-service'
@@ -188,6 +189,30 @@ describe('PacstallService', () => {
       ])
     })
 
+    it('acquires the shared apt queue for install/remove/upgrade/upgradeAll', async () => {
+      const queue = new FifoAptQueue()
+      const runSpy = vi.spyOn(queue, 'run')
+      const service = new PacstallService({
+        privilegedProcessRunner: async (executable, args) => {
+          recorded.push([executable, ...args])
+          return ok()
+        },
+        helperInstalled: async () => true,
+        aptQueue: queue,
+        metadataDirectory,
+        debugLog: () => {}
+      })
+
+      await service.install('neovim')
+      await service.remove('neovim')
+      await service.upgrade('neovim')
+      await service.upgradeAll()
+
+      // One acquisition per call: a batch takes the slot per item, never across
+      // the whole batch.
+      expect(runSpy).toHaveBeenCalledTimes(4)
+    })
+
     it('rejects an invalid package name before any privileged call', async () => {
       const service = makeService()
 
@@ -215,6 +240,61 @@ describe('PacstallService', () => {
       })
 
       await expect(service.install('neovim')).rejects.toThrow(/Command failed \(exit code 1\)/)
+    })
+
+    it('retries a lock-frontend failure with the injected backoff and then succeeds', async () => {
+      const waits: number[] = []
+      let calls = 0
+      const service = new PacstallService({
+        privilegedProcessRunner: async () => {
+          calls += 1
+          if (calls === 1) {
+            // The lock-frontend marker alone (no "Could not get lock" wording)
+            // must classify as a lock error too.
+            return {
+              exitCode: 100,
+              stdout: '',
+              stderr:
+                'dpkg: error: dpkg frontend lock was locked by another process with pid 7: ' +
+                '/var/lib/dpkg/lock-frontend'
+            }
+          }
+          return ok()
+        },
+        helperInstalled: async () => true,
+        aptLockRetryDelay: async (ms) => {
+          waits.push(ms)
+        },
+        metadataDirectory,
+        debugLog: () => {}
+      })
+
+      await expect(service.install('neovim')).resolves.toBeUndefined()
+
+      expect(calls).toBe(2)
+      // The injected delay records the real schedule, so the test runs instantly.
+      expect(waits).toEqual([2_000])
+    })
+
+    it('does not retry a non-lock pacstall failure', async () => {
+      const waits: number[] = []
+      let calls = 0
+      const service = new PacstallService({
+        privilegedProcessRunner: async () => {
+          calls += 1
+          return { exitCode: 1, stdout: '', stderr: 'E: failed' }
+        },
+        helperInstalled: async () => true,
+        aptLockRetryDelay: async (ms) => {
+          waits.push(ms)
+        },
+        metadataDirectory,
+        debugLog: () => {}
+      })
+
+      await expect(service.install('neovim')).rejects.toThrow(/Command failed \(exit code 1\)/)
+      expect(calls).toBe(1)
+      expect(waits).toEqual([])
     })
   })
 

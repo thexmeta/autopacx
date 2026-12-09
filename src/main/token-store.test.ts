@@ -4,7 +4,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { JsonStore } from './store/json-store'
 import {
   GITHUB_TOKEN_ENC_KEY,
@@ -41,6 +41,7 @@ describe('TokenStore', () => {
   })
 
   afterEach(async () => {
+    vi.restoreAllMocks()
     await rm(directory, { recursive: true, force: true })
   })
 
@@ -125,7 +126,48 @@ describe('TokenStore', () => {
     expect(await tokenStore.hasToken()).toBe(true)
   })
 
-  it('treats an undecryptable ciphertext as no token', async () => {
+  it('treats an undecryptable ciphertext as no token and logs without leaking it', async () => {
+    const ciphertext = Buffer.from('ghp_undecryptable_material').toString('base64')
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const tokenStore = new TokenStore(store, {
+      isEncryptionAvailable: () => true,
+      encryptString: (plainText: string) => Buffer.from(plainText),
+      decryptString: () => {
+        throw new Error('wrong keyring')
+      }
+    })
+    await writeFile(
+      join(directory, 'settings.json'),
+      JSON.stringify({ [GITHUB_TOKEN_ENC_KEY]: ciphertext }),
+      'utf8'
+    )
+
+    expect(await tokenStore.getToken()).toBeNull()
+
+    expect(errorSpy).toHaveBeenCalledTimes(1)
+    const logged = errorSpy.mock.calls
+      .flat()
+      .map((part) => String(part))
+      .join('\n')
+    // Distinguishes "ciphertext present but undecryptable" from "no token stored".
+    expect(logged).toMatch(/stored token/i)
+    expect(logged).toMatch(/cannot be decrypted/i)
+    expect(logged).toMatch(/keyring/)
+    // No ciphertext or token material in the log line.
+    expect(logged).not.toContain(ciphertext)
+    expect(logged).not.toContain('ghp_')
+  })
+
+  it('stays silent when no token is stored, so only undecryptable tokens are logged', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const tokenStore = new TokenStore(store, fakeSafeStorage())
+
+    expect(await tokenStore.getToken()).toBeNull()
+
+    expect(errorSpy).not.toHaveBeenCalled()
+  })
+
+  it('reports hasToken() false when a stored ciphertext cannot be decrypted', async () => {
     const tokenStore = new TokenStore(store, {
       isEncryptionAvailable: () => true,
       encryptString: (plainText: string) => Buffer.from(plainText),
@@ -138,7 +180,8 @@ describe('TokenStore', () => {
       JSON.stringify({ [GITHUB_TOKEN_ENC_KEY]: Buffer.from('x').toString('base64') }),
       'utf8'
     )
+    vi.spyOn(console, 'error').mockImplementation(() => {})
 
-    expect(await tokenStore.getToken()).toBeNull()
+    expect(await tokenStore.hasToken()).toBe(false)
   })
 })

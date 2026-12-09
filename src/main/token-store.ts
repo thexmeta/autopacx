@@ -22,6 +22,15 @@ export const GITHUB_TOKEN_ENC_KEY = 'github_token_enc'
 export const GITHUB_TOKEN_KEY = 'github_token'
 
 /**
+ * Logged when a ciphertext is stored but cannot be decrypted. Fixed text with no
+ * payload: it must never carry the ciphertext or the token.
+ */
+const DECRYPT_FAILED_LOG =
+  'GitHub token: a stored token is present but cannot be decrypted — the OS keyring ' +
+  'may have changed. GitHub requests will be unauthenticated until the token is re-saved ' +
+  'in Settings.'
+
+/**
  * Stores the GitHub personal access token encrypted at rest.
  *
  * The token lives in `settings.json` under {@link GITHUB_TOKEN_ENC_KEY} as a
@@ -32,7 +41,10 @@ export const GITHUB_TOKEN_KEY = 'github_token'
  *
  * When the keyring is unavailable `setToken` refuses rather than silently
  * writing plaintext; `hasToken`/`getToken` still recognise a legacy plaintext
- * token so the app keeps working until the user re-saves it.
+ * token so the app keeps working until the user re-saves it. Both are also
+ * decrypt-aware: a ciphertext the current keyring cannot open is treated as no
+ * token, and `getToken` logs that once per call so anonymous requests are
+ * explainable.
  */
 export class TokenStore {
   private readonly store: JsonStore
@@ -43,11 +55,20 @@ export class TokenStore {
     this.safeStorage = safeStorage
   }
 
-  /** Whether a token is configured (encrypted or a not-yet-migrated plaintext one). */
+  /**
+   * Whether a usable token is configured: either an encrypted token that actually
+   * decrypts, or a not-yet-migrated plaintext one.
+   *
+   * A stored ciphertext that cannot be decrypted (e.g. the keyring changed) counts
+   * as no token, matching what {@link getToken} can hand to callers. This probe
+   * stays silent — {@link getToken} logs the decrypt failure.
+   */
   async hasToken(): Promise<boolean> {
     const settings = await this.store.readSettings()
     const encrypted = settings[GITHUB_TOKEN_ENC_KEY]
-    if (typeof encrypted === 'string' && encrypted.length > 0) return true
+    if (typeof encrypted === 'string' && encrypted.length > 0) {
+      return this.decryptStored(encrypted) !== null
+    }
     const plaintext = settings[GITHUB_TOKEN_KEY]
     return typeof plaintext === 'string' && plaintext.length > 0
   }
@@ -55,20 +76,28 @@ export class TokenStore {
   /**
    * The decrypted token, or `null` when unset. A stored ciphertext that cannot
    * be decrypted (e.g. the keyring changed) is reported as unset rather than
-   * crashing the caller.
+   * crashing the caller, and logged so requests going out unauthenticated are
+   * explainable.
    */
   async getToken(): Promise<string | null> {
     const settings = await this.store.readSettings()
     const encrypted = settings[GITHUB_TOKEN_ENC_KEY]
     if (typeof encrypted === 'string' && encrypted.length > 0) {
-      try {
-        return this.safeStorage.decryptString(Buffer.from(encrypted, 'base64'))
-      } catch {
-        return null
-      }
+      const token = this.decryptStored(encrypted)
+      if (token === null) console.error(DECRYPT_FAILED_LOG)
+      return token
     }
     const plaintext = settings[GITHUB_TOKEN_KEY]
     return typeof plaintext === 'string' && plaintext.length > 0 ? plaintext : null
+  }
+
+  /** Decrypts a stored base64 ciphertext, or `null` when the keyring rejects it. */
+  private decryptStored(encrypted: string): string | null {
+    try {
+      return this.safeStorage.decryptString(Buffer.from(encrypted, 'base64'))
+    } catch {
+      return null
+    }
   }
 
   /**

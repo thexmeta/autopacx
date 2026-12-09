@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 PlebOne
 
+import { mkdtemp, rm } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import type { Settings } from '@core/api'
 import { InstallType } from '@core/models/install-type'
@@ -31,6 +35,10 @@ import type { HttpClient, HttpResponse } from './services/http'
 import { GitHubReleaseSource, ReleaseSourceRegistry } from './services/release-source'
 import type { ReleaseSource } from './services/release-source'
 import { SourceForgeReleaseSource } from './services/sourceforge-release-source'
+import { FifoAptQueue } from './services/apt-queue'
+import type { AptQueue, AptQueueLease } from './services/apt-queue'
+import { InstallerService } from './services/installer-service'
+import { PacstallService } from './services/pacstall-service'
 
 // The main-process clipboard is the only Electron surface `createHandlers`
 // touches. Stub it so this suite stays Node-only and can drive the value.
@@ -296,6 +304,7 @@ describe('read handlers', () => {
 
     expect(result['theme']).toBe('dark')
     expect(result['hasGithubToken']).toBe(true)
+    expect(result['hasStoredGithubToken']).toBe(true)
     expect(result['github_token']).toBeUndefined()
     expect(result['github_token_enc']).toBeUndefined()
   })
@@ -1608,9 +1617,22 @@ describe('settings defaults', () => {
 // --- maskSettings -----------------------------------------------------------
 
 describe('maskSettings', () => {
-  it('removes both token keys and adds the flag', () => {
+  it('removes both token keys and adds the flags', () => {
     const masked = maskSettings({ theme: 'dark', github_token: 'a', github_token_enc: 'b' }, true)
-    expect(masked).toEqual({ theme: 'dark', hasGithubToken: true })
+    expect(masked).toEqual({
+      theme: 'dark',
+      hasGithubToken: true,
+      hasStoredGithubToken: true
+    })
+  })
+
+  it('reports no stored token when both token keys are absent', () => {
+    const masked = maskSettings({ theme: 'dark' }, false)
+    expect(masked).toEqual({
+      theme: 'dark',
+      hasGithubToken: false,
+      hasStoredGithubToken: false
+    })
   })
 })
 
@@ -1630,5 +1652,449 @@ describe('createDebService', () => {
     await service.add({ name: 'tool.deb', packageUrl: 'https://example.test/tool.deb' })
 
     expect(h.getDebs().map((pkg) => pkg.name)).toEqual(['tool.deb'])
+  })
+})
+
+// --- apt queue no-bypass ----------------------------------------------------
+
+/**
+ * Counts every grant and release of the shared apt queue.
+ *
+ * Delegates to a real {@link FifoAptQueue}, so serialisation itself is the
+ * production one; the counters exist to prove each deb/pacstall critical
+ * section takes the slot exactly once, per item, and only while it holds it.
+ */
+class RecordingAptQueue implements AptQueue {
+  private readonly inner = new FifoAptQueue()
+  acquires = 0
+  releases = 0
+  inFlight = 0
+  maxInFlight = 0
+
+  async acquire(): Promise<AptQueueLease> {
+    const lease = await this.inner.acquire()
+    this.acquires += 1
+    this.inFlight += 1
+    this.maxInFlight = Math.max(this.maxInFlight, this.inFlight)
+    let released = false
+    return {
+      release: (): void => {
+        if (released) return
+        released = true
+        this.releases += 1
+        this.inFlight -= 1
+        lease.release()
+      }
+    }
+  }
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    const lease = await this.acquire()
+    try {
+      return await task()
+    } finally {
+      lease.release()
+    }
+  }
+}
+
+/** Resolves on the next macrotask, once every queued microtask has run. */
+function afterMicrotasks(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+/**
+ * A harness over the REAL installer, pacstall and deb services (not stubs), so
+ * a test can observe the queue every IPC install/uninstall path actually takes.
+ * Only the OS boundary is faked: the privileged runner records the verb and
+ * whether the queue slot was held, and downloads resolve to a local path.
+ */
+function makeQueueHarness(
+  init: { apps?: TrackedApp[]; debs?: TrackedDebPackage[]; pacstall?: TrackedPacstallPackage[] } = {},
+  tmp: string
+) {
+  let apps = [...(init.apps ?? [])]
+  let debs = [...(init.debs ?? [])]
+  let pacstallPackages = [...(init.pacstall ?? [])]
+  let settings: Record<string, unknown> = {}
+
+  const store: StoreLike = {
+    readApps: async () => [...apps],
+    writeApps: async (next) => {
+      apps = [...next]
+    },
+    readDebPackages: async () => [...debs],
+    writeDebPackages: async (next) => {
+      debs = [...next]
+    },
+    readPacstallPackages: async () => [...pacstallPackages],
+    writePacstallPackages: async (next) => {
+      pacstallPackages = [...next]
+    },
+    readSettings: async () => ({ ...settings }),
+    writeSettings: async (next) => {
+      settings = { ...next }
+    }
+  }
+
+  const queue = new RecordingAptQueue()
+  /** Every privileged helper invocation, with whether the queue slot was held. */
+  const privileged: Array<{ verb: string; held: boolean }> = []
+  /** Optional per-test hook that runs inside the helper call (to gate it). */
+  let beforeRun: ((verb: string) => Promise<void>) | null = null
+
+  const runner = async (
+    _executable: string,
+    args: readonly string[]
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
+    // argv is [helper, verb, ...args]; holding the slot is the whole point.
+    const verb = String(args[1])
+    privileged.push({ verb, held: queue.inFlight === 1 })
+    if (beforeRun != null) await beforeRun(verb)
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+
+  const installer = new InstallerService({
+    aptQueue: queue,
+    privilegedProcessRunner: runner,
+    helperInstalled: async () => true,
+    appSupportDirectory: async () => join(tmp, 'appdata'),
+    // Hermetic system facts: the launch ladder resolves nothing, so no host
+    // process is consulted and the install result carries no launch command.
+    launchEnvironment: {
+      packageFileList: async () => [],
+      desktopExec: async () => null,
+      isExecutable: async () => false,
+      which: async () => null
+    },
+    packageLaunchCommandResolver: async () => null,
+    debugLog: () => undefined
+  })
+  // The download itself is irrelevant here: the queue wraps the install step.
+  vi.spyOn(installer, 'downloadFile').mockImplementation(async (_url, filename) =>
+    join(tmp, filename)
+  )
+
+  const pacstall = new PacstallService({
+    aptQueue: queue,
+    privilegedProcessRunner: runner,
+    helperInstalled: async () => true,
+    metadataDirectory: join(tmp, 'pacstall-meta'),
+    appSupportDirectory: async () => join(tmp, 'appdata'),
+    registry: {
+      fetchPackageInfo: async () => ({
+        pkgname: '',
+        pkgver: '',
+        pkgdesc: '',
+        arch: [],
+        depends: [],
+        optdepends: [],
+        makedepends: [],
+        maintainer: '',
+        url: '',
+        license: [],
+        source: [],
+        sha256sums: []
+      })
+    },
+    debugLog: () => undefined
+  })
+
+  const github: GitHubLike = {
+    getLatestRelease: vi.fn(),
+    getLatestReleaseWithPackageInfo: vi.fn(),
+    getGithubReleaseAssets: vi.fn(),
+    searchRepositories: vi.fn()
+  }
+  const database: DatabaseLike = {
+    fetchDebInfo: vi.fn(async () => ({
+      version: '1.0.0',
+      fileSize: null,
+      fileDate: null,
+      resolvedUrl: null
+    }))
+  }
+  const findInstalledPackage = vi.fn(async (): Promise<string | null> => null)
+  const external: ExternalCheckerLike = {
+    getExternalVersion: vi.fn(async () => null),
+    getExternalDebVersion: vi.fn(async () => null),
+    findInstalledPackage,
+    isExecutableOnPath: vi.fn(async () => false)
+  }
+  const token: TokenLike = {
+    hasToken: vi.fn(async () => false),
+    setToken: vi.fn(async () => undefined)
+  }
+  const config: ConfigLike = {
+    exportConfig: vi.fn(async () => ''),
+    importConfig: vi.fn(async () => 0)
+  }
+  const debugLog: DebugLogLike = {
+    readTail: vi.fn(async () => ({ content: '', truncated: false })),
+    clear: vi.fn(async () => undefined),
+    setEnabled: vi.fn()
+  }
+  const externalLink: ExternalLinkLike = { open: vi.fn(async () => undefined) }
+  const pacstallRegistry: PacstallRegistryPort = {
+    fetchIndex: vi.fn(async () => ({
+      names: [],
+      fetchedAt: new Date().toISOString(),
+      fromCache: false
+    })),
+    fetchPackageInfo: vi.fn(async () => ({
+      pkgname: '',
+      pkgver: '',
+      pkgdesc: '',
+      arch: [],
+      depends: [],
+      optdepends: [],
+      makedepends: [],
+      maintainer: '',
+      url: '',
+      license: [],
+      source: [],
+      sha256sums: []
+    }))
+  }
+  const installLocation: InstallLocationLike = { suggestTargets: vi.fn(async () => []) }
+  const emit = vi.fn()
+  const sources = new ReleaseSourceRegistry([new GitHubReleaseSource(github)])
+
+  const handlers = createHandlers({
+    store,
+    github,
+    sources,
+    installer,
+    database,
+    external,
+    token,
+    config,
+    debugLog,
+    externalLink,
+    pacstall,
+    pacstallRegistry,
+    installLocation,
+    appVersion: '1.0.0',
+    emit
+  })
+
+  return {
+    handlers,
+    queue,
+    privileged,
+    installer,
+    pacstall,
+    github,
+    findInstalledPackage,
+    setBeforeRun: (hook: ((verb: string) => Promise<void>) | null) => {
+      beforeRun = hook
+    },
+    getApps: () => apps,
+    getDebs: () => debs,
+    getPacstall: () => pacstallPackages
+  }
+}
+
+/** A tracked deb row wired to the queue harness's seeded store. */
+function seededDeb(overrides: Partial<ConstructorParameters<typeof TrackedDebPackage>[0]> = {}) {
+  return trackedDeb({ packageName: 'thing', ...overrides })
+}
+
+describe('apt queue no-bypass across install/uninstall paths', () => {
+  it('installDeb acquires the shared queue around the apt-install critical section', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'autopacx-ipc-queue-'))
+    try {
+      const h = makeQueueHarness({ debs: [trackedDeb({ id: 1, name: 'thing.deb' })] }, tmp)
+
+      await h.handlers.installDeb([trackedDeb({ id: 1, name: 'thing.deb' }).toMap()])
+
+      // One grant, one release, and the helper only ever ran while holding it.
+      expect(h.queue.acquires).toBe(1)
+      expect(h.queue.releases).toBe(1)
+      expect(h.queue.inFlight).toBe(0)
+      expect(h.privileged).toEqual([{ verb: 'apt-install', held: true }])
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('installApp of a deb asset acquires the same queue', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'autopacx-ipc-queue-'))
+    try {
+      const h = makeQueueHarness({ apps: [trackedApp()] }, tmp)
+      vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+        release: release('v2.0.0'),
+        packageName: 'app.deb',
+        downloadUrl: 'https://example.com/app.deb',
+        releaseDate: null
+      })
+
+      await h.handlers.installApp([trackedApp().toMap(), {}])
+
+      expect(h.queue.acquires).toBe(1)
+      expect(h.queue.releases).toBe(1)
+      expect(h.privileged).toEqual([{ verb: 'apt-install', held: true }])
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('uninstallApp (deb) and uninstallDebPackage each acquire the queue and keep the row', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'autopacx-ipc-queue-'))
+    try {
+      const app = trackedApp({
+        id: 1,
+        installType: InstallType.deb,
+        packageName: 'app',
+        installedVersion: '1.0.0'
+      })
+      const deb = seededDeb({ id: 1 })
+      const h = makeQueueHarness({ apps: [app], debs: [deb] }, tmp)
+      vi.mocked(h.findInstalledPackage).mockResolvedValue('app')
+
+      await h.handlers.uninstallApp([app.toMap()])
+      await h.handlers.uninstallDebPackage([deb.toMap()])
+
+      // Per-item acquisition: one slot per removal, never a shared batch slot.
+      expect(h.queue.acquires).toBe(2)
+      expect(h.queue.releases).toBe(2)
+      expect(h.privileged).toEqual([
+        { verb: 'dpkg-remove', held: true },
+        { verb: 'dpkg-remove', held: true }
+      ])
+      // Uninstall keeps the tracked rows (Delete is the separate operation).
+      expect(h.getApps()).toHaveLength(1)
+      expect(h.getDebs()).toHaveLength(1)
+      expect(h.getApps()[0]?.installedVersion).toBeNull()
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('pacstall install, remove and upgrade acquire the same queue', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'autopacx-ipc-queue-'))
+    try {
+      const pkg = trackedPacstall({ id: 1 })
+      const h = makeQueueHarness({ pacstall: [pkg] }, tmp)
+
+      await h.handlers.installPacstallPackage([pkg.toMap()])
+      await h.handlers.uninstallPacstallPackage([pkg.toMap()])
+      await h.handlers.updatePacstallPackage([pkg.toMap()])
+
+      expect(h.queue.acquires).toBe(3)
+      expect(h.queue.releases).toBe(3)
+      expect(h.privileged).toEqual([
+        { verb: 'pacstall-install', held: true },
+        { verb: 'pacstall-remove', held: true },
+        { verb: 'pacstall-upgrade', held: true }
+      ])
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('batchInstall takes the slot once per item and never holds it across the batch', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'autopacx-ipc-queue-'))
+    try {
+      const first = seededDeb({ id: 1, displayName: 'First' })
+      const second = seededDeb({
+        id: 2,
+        displayName: 'Second',
+        name: 'other',
+        packageUrl: 'https://example.test/other.deb'
+      })
+      const pkg = trackedPacstall({ id: 1 })
+      const h = makeQueueHarness({ debs: [first, second], pacstall: [pkg] }, tmp)
+
+      await h.handlers.batchInstall([
+        [],
+        [first.toMap(), second.toMap()],
+        [pkg.toMap()]
+      ])
+
+      // Three items, three grants: a slot held across the batch would be one.
+      expect(h.queue.acquires).toBe(3)
+      expect(h.queue.releases).toBe(3)
+      expect(h.queue.maxInFlight).toBe(1)
+      expect(h.privileged.map((call) => call.verb)).toEqual([
+        'apt-install',
+        'apt-install',
+        'pacstall-install'
+      ])
+      expect(h.privileged.every((call) => call.held)).toBe(true)
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('runs a pacstall install only after a deb removal releases the one shared queue', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'autopacx-ipc-queue-'))
+    try {
+      const h = makeQueueHarness({}, tmp)
+      let releaseFirst!: () => void
+      const gate = new Promise<void>((resolve) => {
+        releaseFirst = resolve
+      })
+      let enteredFirst!: () => void
+      const firstEntered = new Promise<void>((resolve) => {
+        enteredFirst = resolve
+      })
+      let first = true
+      h.setBeforeRun(async () => {
+        if (!first) return
+        first = false
+        enteredFirst()
+        await gate
+      })
+
+      const removing = h.installer.uninstallDebPackage(seededDeb({ packageName: 'one' }))
+      const installing = h.pacstall.install('neovim')
+
+      // The deb removal is inside its critical section and still holds the slot.
+      await firstEntered
+      await afterMicrotasks()
+      expect(h.privileged).toHaveLength(1)
+      expect(h.queue.inFlight).toBe(1)
+
+      releaseFirst()
+      await Promise.all([removing, installing])
+
+      // FIFO: the pacstall verb ran only after the deb removal released.
+      expect(h.privileged.map((call) => call.verb)).toEqual(['dpkg-remove', 'pacstall-install'])
+      expect(h.queue.maxInFlight).toBe(1)
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('apt queue no-bypass source audit', () => {
+  function sourceOf(relativePath: string): string {
+    return readFileSync(join(process.cwd(), 'src', 'main', relativePath), 'utf8')
+  }
+
+  it('never hands a dpkg/apt lock verb to runPrivileged outside the queued wrapper', () => {
+    const source = sourceOf('services/installer-service.ts')
+    // A lock-taking verb must go through runQueuedApt, which acquires the queue.
+    expect(source).not.toMatch(/runPrivileged\(\s*'apt-install'/)
+    expect(source).not.toMatch(/runPrivileged\(\s*'dpkg-remove'/)
+    expect(source).toMatch(/runQueuedApt\(\s*'apt-install'/)
+    // Both removal paths (uninstallPackage and uninstallDebPackage) are queued.
+    expect(source.match(/runQueuedApt\(\s*'dpkg-remove'/g)).toHaveLength(2)
+  })
+
+  it('never hands a pacstall verb to runPrivileged outside the queued wrapper', () => {
+    const source = sourceOf('services/pacstall-service.ts')
+    expect(source).not.toMatch(/runPrivileged\(\s*'pacstall-/)
+    expect(source).toMatch(/runQueuedPrivileged\(\s*'pacstall-install'/)
+    expect(source).toMatch(/runQueuedPrivileged\(\s*'pacstall-remove'/)
+  })
+
+  it('never invokes pkexec or a privileged runner from the IPC layer', () => {
+    const source = sourceOf('ipc-handlers.ts')
+    // The IPC layer delegates every install/uninstall to a queued service.
+    expect(source).not.toMatch(/pkexec/)
+    expect(source).not.toMatch(/runPrivileged/)
+    expect(source).not.toMatch(/privilegedProcessRunner/)
   })
 })

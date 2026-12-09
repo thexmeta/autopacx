@@ -60,7 +60,10 @@ export type SettingsSheetProps = {
 
 type SettingsFormProps = {
   settings: MaskedSettings
+  /** A token is stored AND the current keyring can decrypt it. */
   hasToken: boolean
+  /** A token is stored on disk, decryptable or not (presence only). */
+  hasStoredToken: boolean
 }
 
 /**
@@ -72,12 +75,17 @@ type SettingsFormProps = {
  * submitted through `setGithubToken`, and the persisted value is never fetched
  * or rendered — only the boolean `hasToken` indicator is shown.
  */
-function SettingsForm({ settings, hasToken }: SettingsFormProps): JSX.Element {
+function SettingsForm({ settings, hasToken, hasStoredToken }: SettingsFormProps): JSX.Element {
   const { theme, setTheme } = useTheme()
   const { setGithubToken, setSettings, exportData, importData } = useActions()
   const pacstallStatus = usePacstallStatus()
   const { notify } = useNotifications()
   const queryClient = useQueryClient()
+
+  // The renderer's only honest read on the request auth state: a stored token
+  // the keyring can decrypt means authenticated requests, anything else goes
+  // out anonymous (the state A2 names 'anonymous' in its error message).
+  const authState: 'anon' | 'auth' = hasToken ? 'auth' : 'anon'
 
   const [token, setToken] = useState('')
   const [confirmingClear, setConfirmingClear] = useState(false)
@@ -283,9 +291,9 @@ function SettingsForm({ settings, hasToken }: SettingsFormProps): JSX.Element {
       <section className="space-y-2">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">GitHub API</h3>
         <p className="text-2xs text-muted">
-          {hasToken
+          {authState === 'auth'
             ? 'A GitHub token is configured.'
-            : 'No GitHub token configured. Add one to raise API rate limits.'}
+            : 'GitHub requests are anonymous — add a token, or re-save it if the OS keyring changed.'}
         </p>
         <TextField
           label="Personal access token"
@@ -303,7 +311,10 @@ function SettingsForm({ settings, hasToken }: SettingsFormProps): JSX.Element {
         >
           {setGithubToken.isPending ? 'Saving…' : 'Save token'}
         </Button>
-        {hasToken ? (
+        {/* Gated on stored presence, not decryptability: a ciphertext the
+            current keyring cannot open is still on disk, and clearing it is the
+            only way out. `setToken('')` deletes both keys and is idempotent. */}
+        {hasToken || hasStoredToken ? (
           <div>
             <Button
               variant="danger"
@@ -495,7 +506,11 @@ export function SettingsSheet({ open, onClose }: SettingsSheetProps): JSX.Elemen
       }
     >
       {settings ? (
-        <SettingsForm settings={settings} hasToken={hasToken === true} />
+        <SettingsForm
+          settings={settings}
+          hasToken={hasToken === true}
+          hasStoredToken={settings.hasStoredGithubToken === true}
+        />
       ) : (
         <p className="py-4 text-xs text-muted">Loading settings…</p>
       )}

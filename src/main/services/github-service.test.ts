@@ -1239,7 +1239,7 @@ describe('GitHubService rate-limit remaining tracking (criteria 3)', () => {
 })
 
 describe('GitHubService bounded backoff on 403/429 (criteria 4)', () => {
-  it('retries a 429 honouring Retry-After and succeeds under the cap', async () => {
+  it('retries an authenticated 429 honouring Retry-After and succeeds under the cap', async () => {
     vi.useFakeTimers()
     try {
       let call = 0
@@ -1260,7 +1260,13 @@ describe('GitHubService bounded backoff on 403/429 (criteria 4)', () => {
           url: 'https://api.github.com/search/repositories'
         }
       })
-      const service = new GitHubService({ httpClient: client, maxRetries: 5 })
+      const service = new GitHubService({
+        httpClient: client,
+        maxRetries: 5,
+        // A configured token keeps the request on the authenticated path, which
+        // is the only path that still retries (an anonymous request fails fast).
+        getSettings: async () => ({ github_token: '[REDACTED]' })
+      })
 
       const pending = service.searchRepositories('pacstall')
       // Advance past the accumulated backoff waits (1s, 2s, 4s).
@@ -1276,7 +1282,7 @@ describe('GitHubService bounded backoff on 403/429 (criteria 4)', () => {
     }
   })
 
-  it('caps retries: six consecutive 429s throw GitHubRateLimitError after at most maxRetries attempts', async () => {
+  it('caps retries: six consecutive 429s on an authenticated request throw GitHubRateLimitError after at most maxRetries attempts', async () => {
     vi.useFakeTimers()
     try {
       const { request, client } = stubHttp(async () => ({
@@ -1285,7 +1291,11 @@ describe('GitHubService bounded backoff on 403/429 (criteria 4)', () => {
         body: '',
         url: 'https://api.github.com/search/repositories'
       }))
-      const service = new GitHubService({ httpClient: client, maxRetries: 5 })
+      const service = new GitHubService({
+        httpClient: client,
+        maxRetries: 5,
+        getSettings: async () => ({ github_token: '[REDACTED]' })
+      })
 
       const pending = service.searchRepositories('pacstall')
       // Do not attach a handler before advancing; suppress the transient
@@ -1302,6 +1312,136 @@ describe('GitHubService bounded backoff on 403/429 (criteria 4)', () => {
     }
   })
 })
+
+describe('GitHubService anonymous rate-limit fail-fast (A2)', () => {
+  const resetEpoch = Math.floor(Date.now() / 1000) + 3600
+  const GUIDANCE = 'configure a token in Settings, or re-save it if the OS keyring changed'
+
+  function rateLimited(status: number): HttpResponse {
+    return {
+      status,
+      headers: {
+        'retry-after': '60',
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': String(resetEpoch),
+        'x-ratelimit-resource': 'core'
+      },
+      body: JSON.stringify({ message: 'API rate limit exceeded' }),
+      url: 'https://api.github.com/repos/o/r/releases?per_page=100'
+    }
+  }
+
+  it('throws on the first anonymous 403 with zero retries', async () => {
+    const { request, client } = stubHttp(async () => rateLimited(403))
+    const service = new GitHubService({ httpClient: client, maxRetries: 5 })
+
+    const error = await service.getReleases('o', 'r').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    // Fail fast: a single transport call, no backoff retries for an anon request.
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('fails fast the same way on a 429', async () => {
+    const { request, client } = stubHttp(async () => rateLimited(429))
+    const service = new GitHubService({ httpClient: client, maxRetries: 5 })
+
+    const error = await service.getReleases('o', 'r').catch((err: unknown) => err)
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('positive control: the same 403 IS retried when the request is authenticated', async () => {
+    vi.useFakeTimers()
+    try {
+      let call = 0
+      const { request, client } = stubHttp(async (): Promise<HttpResponse> => {
+        call += 1
+        // First attempt 403, retry also 403: the loop must run maxRetries+1 times.
+        return { ...rateLimited(403), headers: { 'retry-after': '1' } }
+      })
+      const service = new GitHubService({
+        httpClient: client,
+        maxRetries: 2,
+        getSettings: async () => ({ github_token: '[REDACTED]' })
+      })
+
+      const captured = service.getReleases('o', 'r').catch((err: unknown) => err)
+      await vi.advanceTimersByTimeAsync(5000)
+      const error = await captured
+
+      expect(error).toBeInstanceOf(GitHubRateLimitError)
+      // 1 initial + 2 retries: bounded retry is retained for authenticated calls.
+      expect(request).toHaveBeenCalledTimes(3)
+      expect(call).toBe(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('carries authState=anon and the reset timestamp', async () => {
+    const { client } = stubHttp(async () => rateLimited(403))
+    const service = new GitHubService({ httpClient: client, maxRetries: 5 })
+
+    const error = (await service.getReleases('o', 'r').catch(
+      (err: unknown) => err
+    )) as GitHubRateLimitError
+
+    expect(error.authState).toBe('anon')
+    expect(error.reset).toBe(resetEpoch)
+  })
+
+  it('message contains the stable anonymous token and the generic keyring-aware guidance', async () => {
+    const { client } = stubHttp(async () => rateLimited(403))
+    const service = new GitHubService({ httpClient: client, maxRetries: 5 })
+
+    const error = (await service.getReleases('o', 'r').catch(
+      (err: unknown) => err
+    )) as GitHubRateLimitError
+
+    // Locked contract A2->A3b: the renderer detects this exact substring.
+    expect(error.message).toContain('anonymous')
+    // Generic remedy covering both a missing token and an undecryptable keyring.
+    expect(error.message).toContain(GUIDANCE)
+  })
+
+  it('does not distinguish missing-token vs undecryptable in the message', async () => {
+    const { client } = stubHttp(async () => rateLimited(403))
+    const service = new GitHubService({ httpClient: client, maxRetries: 5 })
+
+    const error = (await service.getReleases('o', 'r').catch(
+      (err: unknown) => err
+    )) as GitHubRateLimitError
+
+    // Positive control: the one unified remedy IS present, so the absence checks
+    // below prove the message is generic rather than empty.
+    expect(error.message).toContain(GUIDANCE)
+    // github-service cannot see why the token is absent, so it must not claim a
+    // specific cause; that distinction lives in A1's console.error + hasToken.
+    expect(error.message).not.toContain('undecryptable')
+    expect(error.message).not.toContain('no token stored')
+  })
+
+  it('authenticated rate-limit errors omit the anonymous guidance and carry authState=auth', async () => {
+    const { client } = stubHttp(async () => rateLimited(403))
+    const service = new GitHubService({
+      httpClient: client,
+      maxRetries: 0,
+      getSettings: async () => ({ github_token: '[REDACTED]' })
+    })
+
+    const error = (await service.getReleases('o', 'r').catch(
+      (err: unknown) => err
+    )) as GitHubRateLimitError
+
+    expect(error).toBeInstanceOf(GitHubRateLimitError)
+    expect(error.authState).toBe('auth')
+    expect(error.message).toContain('authenticated')
+    expect(error.message).not.toContain(GUIDANCE)
+  })
+})
+
 
 describe('GitHubService search cadence (criteria 5)', () => {
   it('delays the second search by at least 6000 ms when unauthenticated', async () => {
@@ -1808,9 +1948,7 @@ describe('GitHubService anon downgrade on an invalid token (T2)', () => {
   })
 
   it('stops after one unauthenticated retry even if the retry is also rejected', async () => {
-    let call = 0
     const { request, client } = stubHttp(async (url): Promise<HttpResponse> => {
-      call += 1
       return { status: 401, headers: {}, body: BAD_CREDENTIALS, url }
     })
     const service = new GitHubService({

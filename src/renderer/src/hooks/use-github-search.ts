@@ -110,6 +110,14 @@ export interface GithubRateLimitInfo {
   readonly resetAt: Date | null
   /** `Retry-After` seconds, when the response carried one, or `null`. */
   readonly retryAfterSeconds: number | null
+  /**
+   * The budget the rejected request spent, or `null` when the message names
+   * neither. `GitHubRateLimitError` folds the state into its message
+   * ('anonymous'/'authenticated') because Electron's structured clone drops
+   * the error's own field; the anonymous branch is contractually spelled
+   * 'anonymous' (A2->A3b).
+   */
+  readonly authState: 'anon' | 'auth' | null
 }
 
 /**
@@ -128,8 +136,18 @@ export function parseGithubRateLimit(error: unknown): GithubRateLimitInfo | null
   const resetSeconds = resetMatch != null ? Number.parseInt(resetMatch[1], 10) : Number.NaN
   const retrySeconds = retryMatch != null ? Number.parseInt(retryMatch[1], 10) : Number.NaN
 
+  // 'anonymous' is the locked token A2 emits for an unauthenticated rejection;
+  // 'authenticated' is its counterpart. Whole-word match keeps an incidental
+  // substring from being read as a state.
+  const authState = /\banonymous\b/i.test(message)
+    ? 'anon'
+    : /\bauthenticated\b/i.test(message)
+      ? 'auth'
+      : null
+
   return {
     resetAt: Number.isFinite(resetSeconds) ? new Date(resetSeconds * 1000) : null,
-    retryAfterSeconds: Number.isFinite(retrySeconds) ? retrySeconds : null
+    retryAfterSeconds: Number.isFinite(retrySeconds) ? retrySeconds : null,
+    authState
   }
 }

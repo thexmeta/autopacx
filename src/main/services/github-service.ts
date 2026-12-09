@@ -166,6 +166,17 @@ export interface SearchRepositoriesOptions {
 }
 
 /**
+ * Guidance folded into an anonymous rate-limit error. GitHub's anonymous budget
+ * is per-IP, so retrying cannot raise it; the fix is to authenticate. The text
+ * is deliberately generic: github-service sees only the injected settings map,
+ * so it cannot tell a missing token from an undecryptable one (that distinction
+ * lives in A1's `console.error` + `hasToken`). Naming both remedies in one
+ * sentence keeps the message honest for either cause.
+ */
+const ANON_RATE_LIMIT_GUIDANCE =
+  'configure a token in Settings, or re-save it if the OS keyring changed'
+
+/**
  * Raised when GitHub answers with 403/429 because a rate limit was hit.
  * Carries the response's rate-limit hints so the UI can tell the user when to
  * retry, and names the resource bucket plus URL path that actually failed
@@ -179,6 +190,13 @@ export class GitHubRateLimitError extends Error {
   readonly reset: number | null
   /** `x-ratelimit-remaining` header, or `null`. */
   readonly remaining: number | null
+  /**
+   * Auth state the failing request spent (`anon`/`auth`), or `null` when the
+   * caller did not report it. Available to in-process callers only: Electron's
+   * structured clone drops custom Error fields over IPC, which is why the state
+   * is also folded into the message.
+   */
+  readonly authState: 'anon' | 'auth' | null
 
   constructor(
     status: number,
@@ -209,12 +227,17 @@ export class GitHubRateLimitError extends Error {
       hints.push(limits.authState === 'auth' ? 'authenticated' : 'anonymous')
     }
     const target = limits.path != null && limits.path.length > 0 ? ` for ${limits.path}` : ''
-    super(`GitHub ${resource} rate limit exceeded${target} (${hints.join(', ')})`)
+    // Anonymous rate limits cannot be outrun by retrying, so the message tells
+    // the user how to authenticate; authenticated ones omit it.
+    const guidance =
+      limits.authState === 'anon' ? ` — ${ANON_RATE_LIMIT_GUIDANCE}` : ''
+    super(`GitHub ${resource} rate limit exceeded${target} (${hints.join(', ')})${guidance}`)
     this.name = 'GitHubRateLimitError'
     this.status = status
     this.retryAfter = limits.retryAfter
     this.reset = limits.reset
     this.remaining = limits.remaining
+    this.authState = limits.authState ?? null
   }
 }
 
@@ -873,7 +896,12 @@ export class GitHubService {
       }
 
       if (response.status === 403 || response.status === 429) {
-        if (attempt >= this.maxRetries) {
+        // Anonymous requests fail fast: the anon budget is per-IP and shared, so
+        // a retry cannot succeed sooner than the reset and only burns quota. The
+        // error names the request anonymous (locked contract A2->A3b) and adds a
+        // generic keyring-aware remedy. Authenticated requests keep the bounded
+        // backoff below, throwing here only once maxRetries is exhausted.
+        if (stateKey === 'anon' || attempt >= this.maxRetries) {
           throw new GitHubRateLimitError(response.status, {
             retryAfter: integerHeader(response.headers, 'retry-after'),
             reset: integerHeader(response.headers, 'x-ratelimit-reset'),

@@ -95,6 +95,13 @@ export interface MaskedSettings {
   readonly github_search_sort?: string
   readonly github_search_per_page?: number
   readonly hasGithubToken: boolean
+  /**
+   * Whether a token is present on disk (encrypted ciphertext or legacy
+   * plaintext), regardless of whether the current OS keyring can decrypt it.
+   * Presence only — never the value. Lets the settings sheet offer Clear when
+   * `hasGithubToken` is false solely because the keyring changed.
+   */
+  readonly hasStoredGithubToken?: boolean
   readonly [key: string]: unknown
 }
 
@@ -142,7 +149,14 @@ export interface OperationProgressEvent {
     | 'checkAppUpdate'
     | 'checkDebUpdate'
   readonly phase:
-    'starting' | 'downloading' | 'installing' | 'removing' | 'checking' | 'done' | 'failed'
+    | 'starting'
+    | 'queued'
+    | 'downloading'
+    | 'installing'
+    | 'removing'
+    | 'checking'
+    | 'done'
+    | 'failed'
   readonly name: string
   readonly completed: number
   readonly total: number

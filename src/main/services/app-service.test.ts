@@ -1487,6 +1487,32 @@ describe('AppService.uninstallApp', () => {
     expect(stored?.lastChecked).toBeInstanceOf(Date)
   })
 
+  it('keeps the tracked row after a deb removal (Delete stays a separate operation)', async () => {
+    const app = trackedApp({
+      id: 7,
+      installedVersion: 'v1.0.0',
+      installType: InstallType.deb,
+      launchCommand: '/usr/bin/app',
+      packageName: 'app'
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.findInstalledPackage).mockResolvedValue('app')
+
+    await h.service.uninstallApp(app)
+
+    // Uninstall clears the install state but never deletes the row: re-adding
+    // after Uninstall keeps working, and Delete is the only removal path.
+    expect(h.getApps()).toHaveLength(1)
+    expect(h.getApps()[0]?.id).toBe(7)
+    expect(h.getApps()[0]?.installedVersion).toBeNull()
+    // The deb removal reaches the package manager through the installer (whose
+    // deb branch is serialised by the shared apt queue).
+    expect(h.installer.uninstallPackage).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(h.installer.uninstallPackage).mock.calls[0]?.[0]?.installType).toBe(
+      InstallType.deb
+    )
+  })
+
   it('delegates a detected dpkg package with a null install type and clears state', async () => {
     // A CopyClip-shaped row: the OS package is installed but AutoPacX never
     // recorded an install type, so the uninstall must reach the package

@@ -31,6 +31,7 @@ import {
   type ReleaseSourceRegistry
 } from './services/release-source'
 import { TrackedRepository } from './services/tracked-repository'
+import { aptQueue as sharedAptQueue } from './services/apt-queue'
 import {
   DEFAULT_INDEX_TTL_HOURS,
   DEFAULT_REGISTRY_BRANCH,
@@ -150,13 +151,24 @@ export const SETTINGS_DEFAULTS: Readonly<Record<string, unknown>> = {
 
 /**
  * Returns the persisted settings with every token key stripped and the
- * `hasGithubToken` flag added, so the renderer never sees the token.
+ * `hasGithubToken`/`hasStoredGithubToken` flags added, so the renderer never
+ * sees the token. Presence and decryptability are separate booleans.
  */
 export function maskSettings(settings: Settings, hasGithubToken: boolean): MaskedSettings {
   const masked: Record<string, unknown> = { ...settings }
   for (const key of TOKEN_KEYS) delete masked[key]
+  // Presence, not decryptability: a ciphertext the current keyring cannot open
+  // still exists on disk and must be clearable from Settings. Only this boolean
+  // crosses IPC, never either key's value.
+  const hasStoredGithubToken = TOKEN_KEYS.some((key) => {
+    const value = settings[key]
+    return typeof value === 'string' && value.length > 0
+  })
+  // Both flags are derived here, so a hand-edited settings.json cannot set them.
   delete masked['hasGithubToken']
   masked['hasGithubToken'] = hasGithubToken
+  delete masked['hasStoredGithubToken']
+  masked['hasStoredGithubToken'] = hasStoredGithubToken
   return masked as MaskedSettings
 }
 
@@ -212,6 +224,33 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
   const debService = createDebService(deps)
 
   /**
+   * The single operation currently wrapped by `withProgress`, so a queued wait
+   * can be reported against the operation that is actually waiting. Set on
+   * entry and cleared on exit only when it is still this operation, so a
+   * concurrent second operation that is waiting keeps ownership of the name.
+   */
+  let activeOperation: Pick<OperationProgressEvent, 'method' | 'name'> | null = null
+
+  /**
+   * Surfaces queued state on the existing OperationProgressEvent: when the
+   * shared apt queue makes a request wait, emit a `queued` phase for the active
+   * operation (no new IpcEvent kind). Registered on the process-wide queue the
+   * installer and pacstall services share.
+   */
+  sharedAptQueue.setOnWait(() => {
+    if (activeOperation === null) return
+    deps.emit({
+      kind: 'operation',
+      method: activeOperation.method,
+      phase: 'queued',
+      name: activeOperation.name,
+      completed: 0,
+      total: 1,
+      detail: 'Waiting for another package operation to finish'
+    })
+  })
+
+  /**
    * Wraps a single long-running operation so it emits a `starting` then a
    * `done`/`failed` {@link OperationProgressEvent} on the event channel. The
    * failure event carries the error message as `detail` and the error is
@@ -222,6 +261,8 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
     name: string,
     fn: () => Promise<T>
   ): Promise<T> => {
+    const operation: Pick<OperationProgressEvent, 'method' | 'name'> = { method, name }
+    activeOperation = operation
     deps.emit({ kind: 'operation', method, phase: 'starting', name, completed: 0, total: 1 })
     try {
       const result = await fn()
@@ -238,6 +279,8 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
         detail: errorMessage(error)
       })
       throw error
+    } finally {
+      if (activeOperation === operation) activeOperation = null
     }
   }
 
@@ -707,7 +750,7 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
         // Token keys are owned by `setGithubToken`; a settings write must never
         // smuggle a plaintext token back onto disk.
         if ((TOKEN_KEYS as readonly string[]).includes(key)) continue
-        if (key === 'hasGithubToken') continue
+        if (key === 'hasGithubToken' || key === 'hasStoredGithubToken') continue
         current[key] = value
       }
       await store.writeSettings(current)
