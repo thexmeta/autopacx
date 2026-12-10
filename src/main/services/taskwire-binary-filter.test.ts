@@ -183,7 +183,13 @@ describe('taskwire binary-filter regression: picker grouping and auto neutrality
 
   function service(): GitHubService {
     const { client } = stubHttp(async () => jsonResponse([releaseJson('v2.0.1', names)]))
-    return new GitHubService({ httpClient: client, identifyAssetType: classify })
+    return new GitHubService({
+      httpClient: client,
+      identifyAssetType: classify,
+      // A configured token keeps these asset-classification tests on the
+      // authenticated path; anonymous requests are refused before transport.
+      getSettings: async () => ({ github_token: '[REDACTED]' })
+    })
   }
 
   it('offers binary, appImage and flatpak as separate groups on the unfiltered path', async () => {

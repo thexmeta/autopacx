@@ -57,6 +57,12 @@ export interface GitHubLike {
     }
   ): Promise<GithubReleaseAssets>
   searchRepositories(query: string, options?: SearchRepositoriesOptions): Promise<RepoSearchResult>
+  /**
+   * Forgets a value GitHub rejected as invalid earlier in this process, so a
+   * re-saved token is retried. Optional so existing `GitHubLike` stubs need no
+   * change; production wiring always supplies it.
+   */
+  clearInvalidToken?(token: string): void
 }
 
 /** Narrow view of `PacstallService`. */

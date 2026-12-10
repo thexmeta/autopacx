@@ -166,7 +166,8 @@ function makeHarness(init: HarnessInit = {}) {
     getLatestRelease: vi.fn(),
     getLatestReleaseWithPackageInfo: vi.fn(),
     getGithubReleaseAssets: vi.fn(),
-    searchRepositories: vi.fn()
+    searchRepositories: vi.fn(),
+    clearInvalidToken: vi.fn()
   }
   const installer: InstallerLike = {
     identifyAssetType: vi.fn(),
@@ -348,6 +349,33 @@ describe('token handlers', () => {
   it('rejects a non-string token', async () => {
     const h = makeHarness()
     await expect(h.handlers.setGithubToken([123])).rejects.toThrow()
+  })
+
+  it('clears the re-saved value from the GitHub rejected-token set, after persisting it', async () => {
+    const h = makeHarness()
+    const order: string[] = []
+    vi.mocked(h.token.setToken).mockImplementation(async () => {
+      order.push('setToken')
+    })
+    vi.mocked(h.github.clearInvalidToken!).mockImplementation(() => {
+      order.push('clearInvalidToken')
+    })
+
+    await h.handlers.setGithubToken(['ghp_resaved'])
+
+    // Re-saving the same value GitHub already rejected must let the next
+    // request try it again; the token is persisted first so the service reads
+    // the new value from settings before its rejection mark is dropped.
+    expect(h.github.clearInvalidToken).toHaveBeenCalledWith('ghp_resaved')
+    expect(order).toEqual(['setToken', 'clearInvalidToken'])
+  })
+
+  it('still resolves when the GitHub service offers no clearInvalidToken', async () => {
+    const h = makeHarness()
+    delete h.github.clearInvalidToken
+
+    await expect(h.handlers.setGithubToken(['ghp_resaved'])).resolves.toBeUndefined()
+    expect(h.token.setToken).toHaveBeenCalledWith('ghp_resaved')
   })
 })
 

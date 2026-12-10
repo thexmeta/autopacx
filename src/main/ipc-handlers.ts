@@ -351,6 +351,10 @@ export function createHandlers(deps: IpcDependencies): IpcHandlers {
     setGithubToken: async (args) => {
       const [value] = SetGithubTokenArgsSchema.parse(args)
       await token.setToken(value)
+      // GitHub may have rejected this exact value earlier in the process, which
+      // marks it for anon-only requests; forgetting it lets the next request try
+      // the freshly saved token instead of staying stuck unauthenticated.
+      deps.github.clearInvalidToken?.(value)
       return undefined
     },
 

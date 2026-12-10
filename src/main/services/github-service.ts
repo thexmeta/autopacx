@@ -769,6 +769,18 @@ export class GitHubService {
     return filterReleaseAssets(release, options, this.identifyAssetType)
   }
 
+  /**
+   * Forgets a token that GitHub rejected earlier in this process, so the very
+   * same value is sent again after the user re-saves it. Re-saving is the only
+   * remedy the user has when the OS keyring changed but the token string did
+   * not, so a sticky rejection would leave them permanently anonymous. Only the
+   * named value is cleared, and an unknown value is a no-op, so every caller may
+   * unconditionally clear whatever it just saved without tracking state.
+   */
+  clearInvalidToken(token: string): void {
+    this.invalidTokens.delete(token)
+  }
+
   /** Builds the request headers, adding the bearer token when configured. */
   private async buildHeaders(token: string | null): Promise<Record<string, string>> {
     const headers: Record<string, string> = {
@@ -899,12 +911,16 @@ export class GitHubService {
       }
 
       if (response.status === 403 || response.status === 429) {
-        // Anonymous requests fail fast: the anon budget is per-IP and shared, so
-        // a retry cannot succeed sooner than the reset and only burns quota. The
-        // error names the request anonymous (locked contract A2->A3b) and adds a
-        // generic keyring-aware remedy. Authenticated requests keep the bounded
-        // backoff below, throwing here only once maxRetries is exhausted.
-        if (stateKey === 'anon' || attempt >= this.maxRetries) {
+        // Read the server's requested wait BEFORE capping. A wait longer than
+        // the cap must fail fast, not be silently shortened into a retry that
+        // burns another call; the same rule applies to anonymous and
+        // authenticated requests, so a short anon Retry-After is honoured
+        // instead of being refused locally.
+        const rawWait = this.rawServerWaitMs(response)
+        if (
+          attempt >= this.maxRetries ||
+          (rawWait != null && rawWait > this.backoffMaxMs)
+        ) {
           throw new GitHubRateLimitError(response.status, {
             retryAfter: integerHeader(response.headers, 'retry-after'),
             reset: integerHeader(response.headers, 'x-ratelimit-reset'),
@@ -914,7 +930,10 @@ export class GitHubService {
             authState: stateKey
           })
         }
-        const wait = this.backoffDelay(response, attempt)
+        const wait = Math.max(
+          0,
+          Math.min(rawWait ?? this.backoffDelay(response, attempt), this.backoffMaxMs)
+        )
         attempt += 1
         void this.debugLog(
           'GitHubService',
@@ -1108,6 +1127,21 @@ export class GitHubService {
     if (this.searchMinIntervalMs != null) return this.searchMinIntervalMs
     const token = await this.resolveToken()
     return token === null ? SEARCH_MIN_INTERVAL_MS_UNAUTH : SEARCH_MIN_INTERVAL_MS_AUTH
+  }
+
+  /**
+   * The uncapped wait the server asked for, in ms: `Retry-After` (seconds)
+   * first, else `x-ratelimit-reset` (epoch seconds) minus now plus a 1 s buffer,
+   * mirroring {@link awaitBudget}. Returns `null` when neither header is
+   * present. Callers compare this against the cap before applying `Math.min`,
+   * so a wait longer than the cap is not shortened into a pointless retry.
+   */
+  private rawServerWaitMs(response: HttpResponse): number | null {
+    const retryAfter = integerHeader(response.headers, 'retry-after')
+    if (retryAfter != null) return retryAfter * 1000
+    const reset = integerHeader(response.headers, 'x-ratelimit-reset')
+    if (reset != null) return reset * 1000 - Date.now() + 1000
+    return null
   }
 
   /**

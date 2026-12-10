@@ -48,7 +48,10 @@ function realService(client: HttpClient): GitHubService {
     httpClient: client,
     // Same adapter as production (`src/main/index.ts`): the app context is
     // forwarded, so app-matched bare binaries classify as binaries.
-    identifyAssetType: (name, app) => installer.identifyAssetType(name, { app: app ?? null })
+    identifyAssetType: (name, app) => installer.identifyAssetType(name, { app: app ?? null }),
+    // Asset-selection tests need real transport calls; anonymous requests are
+    // refused before transport, so configure a token to stay authenticated.
+    getSettings: async () => ({ github_token: '[REDACTED]' })
   })
 }
 

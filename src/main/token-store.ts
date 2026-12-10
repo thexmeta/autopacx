@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 PlebOne
 
+import type { DebugLogSink } from './services/debug-logger'
 import type { JsonStore } from './store/json-store'
 
 /**
@@ -30,6 +31,9 @@ const DECRYPT_FAILED_LOG =
   'may have changed. GitHub requests will be unauthenticated until the token is re-saved ' +
   'in Settings.'
 
+/** Default sink for callers that have no logger; the failure still goes to stderr. */
+const NOOP_DEBUG_LOG: DebugLogSink = () => {}
+
 /**
  * Stores the GitHub personal access token encrypted at rest.
  *
@@ -43,16 +47,22 @@ const DECRYPT_FAILED_LOG =
  * writing plaintext; `hasToken`/`getToken` still recognise a legacy plaintext
  * token so the app keeps working until the user re-saves it. Both are also
  * decrypt-aware: a ciphertext the current keyring cannot open is treated as no
- * token, and `getToken` logs that once per call so anonymous requests are
- * explainable.
+ * token, and `getToken` reports that once per call — to stderr and to the
+ * injected debug sink — so anonymous requests are explainable.
  */
 export class TokenStore {
   private readonly store: JsonStore
   private readonly safeStorage: SafeStorageLike
+  private readonly debugLog: DebugLogSink
 
-  constructor(store: JsonStore, safeStorage: SafeStorageLike) {
+  constructor(
+    store: JsonStore,
+    safeStorage: SafeStorageLike,
+    debugLog: DebugLogSink = NOOP_DEBUG_LOG
+  ) {
     this.store = store
     this.safeStorage = safeStorage
+    this.debugLog = debugLog
   }
 
   /**
@@ -84,7 +94,11 @@ export class TokenStore {
     const encrypted = settings[GITHUB_TOKEN_ENC_KEY]
     if (typeof encrypted === 'string' && encrypted.length > 0) {
       const token = this.decryptStored(encrypted)
-      if (token === null) console.error(DECRYPT_FAILED_LOG)
+      if (token === null) {
+        console.error(DECRYPT_FAILED_LOG)
+        // Also reach autopacx_debug.log: stderr is invisible in a packaged app.
+        void this.debugLog('TokenStore', DECRYPT_FAILED_LOG)
+      }
       return token
     }
     const plaintext = settings[GITHUB_TOKEN_KEY]

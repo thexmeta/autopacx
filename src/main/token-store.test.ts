@@ -26,6 +26,17 @@ function fakeSafeStorage(available = true): SafeStorageLike {
   }
 }
 
+/** A keyring that encrypts fine but cannot open anything (the keyring changed). */
+function failingSafeStorage(): SafeStorageLike {
+  return {
+    isEncryptionAvailable: () => true,
+    encryptString: (plainText: string) => Buffer.from(plainText, 'utf8'),
+    decryptString: () => {
+      throw new Error('wrong keyring')
+    }
+  }
+}
+
 async function readSettingsFile(directory: string): Promise<Record<string, unknown>> {
   const raw = await readFile(join(directory, 'settings.json'), 'utf8')
   return JSON.parse(raw) as Record<string, unknown>
@@ -156,6 +167,55 @@ describe('TokenStore', () => {
     // No ciphertext or token material in the log line.
     expect(logged).not.toContain(ciphertext)
     expect(logged).not.toContain('ghp_')
+  })
+
+  it('reports an undecryptable ciphertext through the injected debug sink', async () => {
+    const ciphertext = Buffer.from('ghp_undecryptable_material').toString('base64')
+    const debugLog = vi.fn()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const tokenStore = new TokenStore(store, failingSafeStorage(), debugLog)
+    await writeFile(
+      join(directory, 'settings.json'),
+      JSON.stringify({ [GITHUB_TOKEN_ENC_KEY]: ciphertext }),
+      'utf8'
+    )
+
+    expect(await tokenStore.getToken()).toBeNull()
+
+    // The debug sink reaches autopacx_debug.log, unlike console.error.
+    expect(debugLog).toHaveBeenCalledTimes(1)
+    const [category, message] = debugLog.mock.calls[0] as [string, string]
+    expect(category).toBe('TokenStore')
+    // Same three facts as the console line: token present, undecryptable, keyring.
+    expect(message).toMatch(/stored token/i)
+    expect(message).toMatch(/cannot be decrypted/i)
+    expect(message).toMatch(/keyring/)
+    // Neither the ciphertext nor token material may reach the log sink.
+    const seen = JSON.stringify(debugLog.mock.calls)
+    expect(seen).not.toContain(ciphertext)
+    expect(seen).not.toContain('ghp_')
+  })
+
+  it('does not call the debug sink when no token is stored', async () => {
+    const debugLog = vi.fn()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const tokenStore = new TokenStore(store, fakeSafeStorage(), debugLog)
+
+    expect(await tokenStore.getToken()).toBeNull()
+
+    expect(debugLog).not.toHaveBeenCalled()
+  })
+
+  it('defaults the debug sink to a no-op so two-argument callers keep working', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const tokenStore = new TokenStore(store, failingSafeStorage())
+    await writeFile(
+      join(directory, 'settings.json'),
+      JSON.stringify({ [GITHUB_TOKEN_ENC_KEY]: Buffer.from('x').toString('base64') }),
+      'utf8'
+    )
+
+    await expect(tokenStore.getToken()).resolves.toBeNull()
   })
 
   it('stays silent when no token is stored, so only undecryptable tokens are logged', async () => {

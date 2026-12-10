@@ -103,7 +103,7 @@ void app.whenReady().then(async () => {
   }
 
   // Encrypt a legacy plaintext GitHub token before any handler can read it.
-  const tokenStore = new TokenStore(store, safeStorage)
+  const tokenStore = new TokenStore(store, safeStorage, debugLog)
   try {
     await tokenStore.migratePlaintext()
   } catch (error) {

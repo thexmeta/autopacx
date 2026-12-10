@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 PlebOne
 
+import packageJson from '../../package.json'
+
 /**
  * Framework-free core of AutoPacX.
  *
@@ -14,7 +16,22 @@ export const APP_NAME = 'autopacx'
 /** Human-readable product name shown in window titles and the UI. */
 export const APP_DISPLAY_NAME = 'AutoPacX'
 
-export const APP_VERSION = '0.2.0'
+/**
+ * Application version, taken from package.json — the single source of truth — so
+ * the HTTP User-Agent and the preload seed always match the version Electron
+ * reports through `app.getVersion()`.
+ */
+export const APP_VERSION = packageJson.version
+
+/** `true` only when `A` and `B` are the identical type. */
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false
+
+// Compile-time drift guard: replacing the derivation above with a hardcoded
+// literal narrows APP_VERSION's type away from the package.json version's type,
+// so this fails `pnpm run typecheck` (and therefore `pnpm run build`).
+const appVersionMatchesPackageJson: Equal<typeof APP_VERSION, typeof packageJson.version> = true
+void appVersionMatchesPackageJson
 
 // --- IPC contract -----------------------------------------------------------
 
