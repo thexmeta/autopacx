@@ -18,3 +18,11 @@ _tmp_*
 
 # Agent / planning artifacts under docs/ are not tracked.
 docs/
+
+# Repo-local agent bookkeeping and tooling files kept out of remote history.
+.beads/
+.openchamber/
+AGENTS.md
+opencode.json
+test-write.txt
+scripts/
