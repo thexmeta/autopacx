@@ -3,7 +3,7 @@
 
 // Ported 1:1 from `test/models/tracked_app_test.dart`.
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { TrackedApp } from './tracked-app'
 import { InstallType } from './install-type'
 import { isNewerVersion, looksLikeVersion, normalizeVersion } from '../version'
@@ -300,6 +300,136 @@ describe('targetPath persistence', () => {
     const stored = app('/opt/app/bin')
     expect(stored.copyWith({ displayName: 'Renamed' }).targetPath).toBe('/opt/app/bin')
     expect(app(null).copyWith({ displayName: 'Renamed' }).targetPath).toBeNull()
+  })
+})
+
+describe('installed manifest', () => {
+  const base = (init: Partial<ConstructorParameters<typeof TrackedApp>[0]> = {}): TrackedApp =>
+    new TrackedApp({
+      id: 42,
+      repoOwner: 'owner',
+      repoName: 'repo',
+      displayName: 'App',
+      createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      ...init
+    })
+
+  const hash = 'a'.repeat(64)
+
+  it('round-trips installed_manifest entries (file/dir/link) and created_dirs through toMap/fromMap/copyWith', () => {
+    const manifest = [
+      { path: '/usr/bin/app', kind: 'file' as const, role: 'binary', sha256: hash },
+      { path: '/usr/share/app', kind: 'dir' as const },
+      { path: '/usr/bin/app-link', kind: 'link' as const, symlinkTarget: '/usr/bin/app' }
+    ]
+    const createdDirs = ['/usr/share/app', '/usr/share/app/icons']
+    const original = base({ installedManifest: manifest, createdDirs })
+
+    expect(original.toMap()['installed_manifest']).toEqual(manifest)
+    expect(original.toMap()['created_dirs']).toEqual(createdDirs)
+
+    const rehydrated = TrackedApp.fromMap(original.toMap())
+    expect(rehydrated.installedManifest).toEqual(manifest)
+    expect(rehydrated.createdDirs).toEqual(createdDirs)
+
+    const copied = original.copyWith({
+      installedManifest: [{ path: '/usr/bin/next', kind: 'file' }],
+      createdDirs: ['/usr/share/next']
+    })
+    expect(copied.installedManifest).toEqual([{ path: '/usr/bin/next', kind: 'file' }])
+    expect(copied.createdDirs).toEqual(['/usr/share/next'])
+    expect(TrackedApp.fromMap(copied.toMap()).installedManifest).toEqual(copied.installedManifest)
+    expect(TrackedApp.fromMap(copied.toMap()).createdDirs).toEqual(copied.createdDirs)
+
+    const unchanged = original.copyWith({ displayName: 'Renamed' })
+    expect(unchanged.installedManifest).toEqual(manifest)
+    expect(unchanged.createdDirs).toEqual(createdDirs)
+
+    const cleared = original.copyWith({ installedManifest: null, createdDirs: null })
+    expect(cleared.installedManifest).toEqual([])
+    expect(cleared.createdDirs).toEqual([])
+  })
+
+  it('legacy map without installed_manifest hydrates installedManifest=[] and createdDirs=[]', () => {
+    const map = base().toMap()
+    delete map['installed_manifest']
+    delete map['created_dirs']
+    delete map['manifest_incomplete']
+
+    const legacy = TrackedApp.fromMap(map)
+    expect(legacy.installedManifest).toEqual([])
+    expect(legacy.createdDirs).toEqual([])
+    expect(legacy.manifestIncomplete).toBe(false)
+    expect(base().toMap()['installed_manifest']).toEqual([])
+    expect(base().toMap()['created_dirs']).toEqual([])
+  })
+
+  it('drops corrupt entries on fromMap while valid siblings survive and no exception is thrown', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const valid = { path: '/usr/share/app/app', kind: 'file', sha256: hash }
+      const map = {
+        ...base().toMap(),
+        installed_manifest: [
+          valid,
+          { path: 'usr/bin/app', kind: 'file' },
+          { path: '/usr/share/../etc/passwd', kind: 'file' },
+          { path: '/usr/bin/app', kind: 'socket' },
+          { path: '/usr/bin/bad-hash', kind: 'file', sha256: 'abc123' },
+          { path: '/usr/bin/short-hash', kind: 'file', sha256: 'a'.repeat(63) },
+          { path: '/usr/bin/non-hex', kind: 'file', sha256: 'z'.repeat(64) },
+          'not-an-object'
+        ]
+      }
+
+      let parsed: TrackedApp | undefined
+      expect(() => {
+        parsed = TrackedApp.fromMap(map)
+      }).not.toThrow()
+
+      expect(parsed?.installedManifest).toEqual([valid])
+      expect(warn).toHaveBeenCalled()
+      expect(warn.mock.calls.some((call) => call.some((arg) => String(arg).includes('42')))).toBe(
+        true
+      )
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('marks manifestIncomplete=true for a manifest with one corrupt entry and round-trips the flag', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const corrupt = TrackedApp.fromMap({
+        ...base().toMap(),
+        installed_manifest: [
+          { path: '/usr/bin/ok', kind: 'file' },
+          { path: 'relative/path', kind: 'file' }
+        ]
+      })
+
+      expect(corrupt.manifestIncomplete).toBe(true)
+      expect(corrupt.toMap()['manifest_incomplete']).toBe(true)
+      expect(TrackedApp.fromMap(corrupt.toMap()).manifestIncomplete).toBe(true)
+      expect(corrupt.copyWith({ displayName: 'Renamed' }).manifestIncomplete).toBe(true)
+      expect(corrupt.copyWith({ manifestIncomplete: false }).manifestIncomplete).toBe(false)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('keeps manifestIncomplete false for clean and legacy rows', () => {
+    const clean = TrackedApp.fromMap({
+      ...base().toMap(),
+      installed_manifest: [{ path: '/usr/bin/ok', kind: 'file', sha256: hash }]
+    })
+    expect(clean.manifestIncomplete).toBe(false)
+    expect(clean.toMap()['manifest_incomplete']).toBe(false)
+
+    const legacyMap = base().toMap()
+    delete legacyMap['installed_manifest']
+    delete legacyMap['manifest_incomplete']
+    expect(TrackedApp.fromMap(legacyMap).manifestIncomplete).toBe(false)
   })
 })
 

@@ -10,6 +10,20 @@ import type { ReleaseProvider } from '../github/repo-reference'
 const SENTINEL = Symbol('TrackedApp.unset')
 type Unset = typeof SENTINEL
 
+export type InstalledManifestKind = 'file' | 'dir' | 'link'
+
+/** One filesystem entry recorded as owned by a root-placed install. */
+export interface InstalledManifestEntry {
+  /** Absolute on-disk path, root-relative with a leading slash. */
+  path: string
+  kind: InstalledManifestKind
+  role?: string
+  /** SHA-256 of the file content at install time (64 hex chars). */
+  sha256?: string
+  /** Absolute target for a symlink entry. */
+  symlinkTarget?: string
+}
+
 export interface TrackedAppInit {
   id?: number | null
   /** The release provider this app is tracked against; defaults to `github`. */
@@ -38,6 +52,12 @@ export interface TrackedAppInit {
    * non-primary links depend on the archive and cannot be re-derived later.
    */
   linkPaths?: string[] | null
+  /** Validated filesystem entries a root-placed install owns. */
+  installedManifest?: InstalledManifestEntry[]
+  /** Parent directories created by the install; pruned only when empty. */
+  createdDirs?: string[]
+  /** True when persisted manifest entries were dropped during hydration. */
+  manifestIncomplete?: boolean
   architectures?: string[] | null
   includePrerelease?: boolean
 }
@@ -89,6 +109,18 @@ export class TrackedApp {
    * other install type and for rows installed before this was recorded.
    */
   readonly linkPaths: string[]
+  /**
+   * Validated filesystem entries a root-placed install owns. Empty for legacy
+   * rows and for installs that predate manifest recording.
+   */
+  readonly installedManifest: InstalledManifestEntry[]
+  /** Parent directories created by the install; pruned only when empty. */
+  readonly createdDirs: string[]
+  /**
+   * True when hydration dropped at least one corrupt manifest entry, so
+   * uninstall cannot trust a subset manifest as complete.
+   */
+  readonly manifestIncomplete: boolean
   readonly architectures: string[]
   readonly includePrerelease: boolean
 
@@ -113,6 +145,9 @@ export class TrackedApp {
     this.targetPath = init.targetPath ?? null
     this.selectedBinaries = init.selectedBinaries ?? []
     this.linkPaths = init.linkPaths ?? []
+    this.installedManifest = init.installedManifest ?? []
+    this.createdDirs = init.createdDirs ?? []
+    this.manifestIncomplete = init.manifestIncomplete ?? false
     this.architectures = init.architectures ?? []
     this.includePrerelease = init.includePrerelease ?? false
   }
@@ -164,6 +199,9 @@ export class TrackedApp {
       target_path: this.targetPath,
       selected_binaries: this.selectedBinaries,
       link_paths: this.linkPaths,
+      installed_manifest: this.installedManifest,
+      created_dirs: this.createdDirs,
+      manifest_incomplete: this.manifestIncomplete,
       architectures: this.architectures,
       include_prerelease: this.includePrerelease
     }
@@ -174,9 +212,11 @@ export class TrackedApp {
     // instead of casting.
     const installedVersion = optionalString(map['installed_version'])
     const latestVersion = optionalString(map['latest_version'])
+    const id = optionalNumber(map['id'])
+    const manifest = parseInstalledManifest(map['installed_manifest'], id)
 
     return new TrackedApp({
-      id: optionalNumber(map['id']),
+      id,
       provider: releaseProviderFromString(map['provider']),
       repoOwner: optionalString(map['repo_owner']) ?? '',
       repoName: optionalString(map['repo_name']) ?? '',
@@ -196,6 +236,10 @@ export class TrackedApp {
       targetPath: optionalString(map['target_path']),
       selectedBinaries: stringArray(map['selected_binaries']) ?? [],
       linkPaths: stringArray(map['link_paths']) ?? [],
+      installedManifest: manifest.entries,
+      createdDirs: stringArray(map['created_dirs']) ?? [],
+      manifestIncomplete:
+        (optionalBoolean(map['manifest_incomplete']) ?? false) || manifest.dropped,
       architectures: stringArray(map['architectures']) ?? [],
       includePrerelease: optionalBoolean(map['include_prerelease']) ?? false
     })
@@ -223,6 +267,9 @@ export class TrackedApp {
       targetPath?: string | null | Unset
       selectedBinaries?: string[] | null | Unset
       linkPaths?: string[] | null | Unset
+      installedManifest?: InstalledManifestEntry[] | null | Unset
+      createdDirs?: string[] | null | Unset
+      manifestIncomplete?: boolean
       architectures?: string[]
       includePrerelease?: boolean
     } = {}
@@ -248,6 +295,9 @@ export class TrackedApp {
       targetPath = SENTINEL,
       selectedBinaries = SENTINEL,
       linkPaths = SENTINEL,
+      installedManifest = SENTINEL,
+      createdDirs = SENTINEL,
+      manifestIncomplete,
       architectures,
       includePrerelease
     } = init
@@ -276,6 +326,10 @@ export class TrackedApp {
       selectedBinaries:
         selectedBinaries === SENTINEL ? this.selectedBinaries : (selectedBinaries ?? []),
       linkPaths: linkPaths === SENTINEL ? this.linkPaths : (linkPaths ?? []),
+      installedManifest:
+        installedManifest === SENTINEL ? this.installedManifest : (installedManifest ?? []),
+      createdDirs: createdDirs === SENTINEL ? this.createdDirs : (createdDirs ?? []),
+      manifestIncomplete: manifestIncomplete ?? this.manifestIncomplete,
       architectures: architectures ?? this.architectures,
       includePrerelease: includePrerelease ?? this.includePrerelease
     })
@@ -326,6 +380,60 @@ export class TrackedApp {
 function nonBlank(value: string | null): string | null {
   if (value == null) return null
   return value.trim().length === 0 ? null : value
+}
+
+const SHA256_PATTERN = /^[0-9a-fA-F]{64}$/
+
+/** Accepts only a well-formed manifest entry; anything malformed yields null. */
+function parseManifestEntry(raw: unknown): InstalledManifestEntry | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const record = raw as Record<string, unknown>
+  const path = record['path']
+  if (typeof path !== 'string' || !path.startsWith('/') || path.split('/').includes('..')) {
+    return null
+  }
+  const kind = record['kind']
+  if (kind !== 'file' && kind !== 'dir' && kind !== 'link') return null
+  const sha256 = record['sha256']
+  if (sha256 != null && (typeof sha256 !== 'string' || !SHA256_PATTERN.test(sha256))) return null
+
+  const entry: InstalledManifestEntry = { path, kind }
+  const role = record['role']
+  if (typeof role === 'string') entry.role = role
+  if (typeof sha256 === 'string') entry.sha256 = sha256
+  const symlinkTarget = record['symlinkTarget']
+  if (typeof symlinkTarget === 'string') entry.symlinkTarget = symlinkTarget
+  return entry
+}
+
+/**
+ * Hydrates a persisted manifest, dropping every corrupt entry with a warning
+ * naming the row so a bad record never throws or reaches uninstall silently.
+ */
+function parseInstalledManifest(
+  value: unknown,
+  rowId: number | null
+): { entries: InstalledManifestEntry[]; dropped: boolean } {
+  if (value == null) return { entries: [], dropped: false }
+  const label = rowId ?? 'unknown'
+  if (!Array.isArray(value)) {
+    console.warn(`TrackedApp ${label}: installed_manifest is not an array; dropping it`)
+    return { entries: [], dropped: true }
+  }
+  const entries: InstalledManifestEntry[] = []
+  let dropped = false
+  value.forEach((raw, index) => {
+    const entry = parseManifestEntry(raw)
+    if (entry === null) {
+      dropped = true
+      console.warn(
+        `TrackedApp ${label}: dropped corrupt installed_manifest entry at index ${index}`
+      )
+      return
+    }
+    entries.push(entry)
+  })
+  return { entries, dropped }
 }
 
 /**

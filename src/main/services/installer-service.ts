@@ -10,12 +10,20 @@ import * as path from 'node:path'
 import { Readable } from 'node:stream'
 import { APP_NAME } from '@core/index'
 import { InstallType } from '@core/models/install-type'
-import type { TrackedApp } from '@core/models/tracked-app'
+import type { InstalledManifestEntry, TrackedApp } from '@core/models/tracked-app'
 import type { TrackedDebPackage } from '@core/models/tracked-deb-package'
 import { extractFetchCause } from './fetch-errors'
 import type { FetchCause } from './fetch-errors'
-import { InstallLocationResolver } from './install-location'
-import { APP_FOLDER_MARKER, AUTOPACX_HELPER_PATH, PACKAGE_NAME_PATTERN } from './privileged-helper'
+import { collisionPreflight, InstallLocationResolver } from './install-location'
+import type { Collision, CollisionCode, ManifestProvider } from './install-location'
+import {
+  APP_FOLDER_MARKER,
+  AUTOPACX_HELPER_PATH,
+  PACKAGE_NAME_PATTERN,
+  ROOT_PLACEMENT_INSTALL_ROOTS,
+  SYSTEM_INSTALL_ROOTS,
+  probeRootFollowCapability
+} from './privileged-helper'
 import type { HelperVerb } from './privileged-helper'
 import { acquireProcessSlot, runProcess } from './process-runner'
 import type { ProcessResult } from './process-runner'
@@ -23,6 +31,9 @@ import { aptQueue as defaultAptQueue, runWithAptLockRetry } from './apt-queue'
 import type { AptLockRetryDelay, AptQueue } from './apt-queue'
 import { createProxyDispatcher, withDispatcher } from './proxy-dispatcher'
 import type { Dispatcher } from 'undici'
+
+/** How the previous record's install layout was classified for an update. */
+type PreviousLayout = 'none' | 'root' | 'legacy'
 
 /**
  * Ported from `lib/services/installer_service.dart`.
@@ -35,11 +46,24 @@ import type { Dispatcher } from 'undici'
  * generic root shell. Both output streams are always drained.
  */
 
+/** Typed reason a root-placement install was refused (Q-ROOT-5). */
+export type InstallFailureCode = CollisionCode | 'MANIFEST_MISSING'
+
+export interface InstallFailureOptions {
+  readonly code?: InstallFailureCode
+  readonly collisions?: readonly Collision[]
+}
+
 /** An install failure whose message is already written for the user to read. */
 export class InstallFailure extends Error {
-  constructor(message: string) {
+  readonly code?: InstallFailureCode
+  readonly collisions: Collision[]
+
+  constructor(message: string, options: InstallFailureOptions = {}) {
     super(message)
     this.name = 'InstallFailure'
+    this.code = options.code
+    this.collisions = options.collisions != null ? [...options.collisions] : []
   }
 
   override toString(): string {
@@ -224,9 +248,21 @@ export interface InstallResult {
   /**
    * `InstallResult.linkPaths`: absolute paths of every link the install
    * created, primary first. Persisted so an uninstall removes exactly them;
-   * empty for non-`appFolder` results.
+   * empty for non-`appFolder` results and for root-placed `appFolder` installs
+   * (Q-ROOT-10: no `/usr/bin/<folderName>` symlink at the root).
    */
   readonly linkPaths?: readonly string[]
+  /**
+   * `InstallResult.installedManifest`: validated filesystem entries the
+   * install owns. Optional so legacy installs and install types without a
+   * manifest stay valid.
+   */
+  readonly installedManifest?: readonly InstalledManifestEntry[]
+  /**
+   * `InstallResult.createdDirs`: parent directories the install created;
+   * pruned on uninstall only when empty. Optional for the same reason.
+   */
+  readonly createdDirs?: readonly string[]
 }
 
 /** What {@link InstallerService.inspectArchive} reports about an archive. */
@@ -258,6 +294,30 @@ export interface InstallPackageOptions {
    * dropped instead of failing the update.
    */
   readonly selectionFromRecord?: boolean
+  /**
+   * Q-ROOT-5: supplies this app's own installed-file manifest plus every
+   * tracked app's manifest. AppService owns the repository read; calls without
+   * a provider treat every existing target as untracked.
+   */
+  readonly manifestProvider?: ManifestProvider
+  /** Allow overwriting an existing untracked regular file (explicit opt-in). */
+  readonly overwriteUntracked?: boolean
+  /**
+   * Previous record's installed-file manifest. Non-empty means the previous
+   * layout was root-placed; empty needs the anchor/launch hints below to tell a
+   * legacy `/opt/<folder>` record from a root record whose manifest is missing.
+   */
+  readonly previousManifest?: readonly InstalledManifestEntry[]
+  /** Previous record's `manifestIncomplete` flag (a corrupt row was dropped). */
+  readonly previousManifestIncomplete?: boolean
+  /** Previous record's `targetPath`, the `/opt/<folder>` virtual anchor. */
+  readonly previousTargetPath?: string | null
+  /** Previous record's `launchCommand`; `/opt/<folder>/...` signals legacy. */
+  readonly previousLaunchCommand?: string | null
+  /** Previous record's `createdDirs`, used to prune dirs on a root→legacy switch. */
+  readonly previousCreatedDirs?: readonly string[]
+  /** Previous record's `linkPaths`, used to remove old links on a legacy→root switch. */
+  readonly previousLinkPaths?: readonly string[]
 }
 
 export interface InstallerServiceOptions {
@@ -291,6 +351,12 @@ export interface InstallerServiceOptions {
    * a test can stage a pre-existing destination tree without root.
    */
   readonly appFolderRoot?: string
+  /**
+   * Filesystem root used to lstat root-placement targets in collision
+   * preflight; '' (the real root) in production. Injectable so tests can stage
+   * pre-existing target files without root, mirroring `appFolderRoot`.
+   */
+  readonly rootFilesystemRoot?: string
   /**
    * Serialises the deb/apt critical sections; defaults to the process-wide
    * shared queue so a deb install and a pacstall install never race on the dpkg
@@ -724,6 +790,53 @@ function hasBinaryNameSignal(basename: string, app: TrackedApp | null): boolean 
   return expectedExecutableNames(app).has(basename)
 }
 
+/**
+ * REQ-072 / ADR-072-1: position-only all-matches trigger. A binary at
+ * `usr/bin/<basename>` (3 segments) requires strip `''`; one at
+ * `opt/<one-segment>/usr/bin/<basename>` (5 segments) requires
+ * `opt/<one-segment>`. Segments compare case-sensitively and a `.`/`..`
+ * wrapper never matches. If every match requires one strip it is returned;
+ * differing strips throw InstallFailure naming every matching relpath; no
+ * match returns null (legacy `/opt/<folder>` layout). `binaries` is
+ * `collectBinaries` output, so denylisted basenames and the exec-bit-or-ELF
+ * signal are already applied.
+ */
+export function detectAppFolderStripPrefix(binaries: readonly string[]): string | null {
+  const matches: { relPath: string; strip: string }[] = []
+  for (const relPath of binaries) {
+    const segments = relPath.split('/')
+    let strip: string | null = null
+    if (
+      segments.length === 3 &&
+      segments[0] === 'usr' &&
+      segments[1] === 'bin' &&
+      segments[2].length > 0
+    ) {
+      strip = ''
+    } else if (
+      segments.length === 5 &&
+      segments[0] === 'opt' &&
+      segments[1].length > 0 &&
+      segments[1] !== '.' &&
+      segments[1] !== '..' &&
+      segments[2] === 'usr' &&
+      segments[3] === 'bin' &&
+      segments[4].length > 0
+    ) {
+      strip = path.posix.join('opt', segments[1])
+    }
+    if (strip != null) matches.push({ relPath, strip })
+  }
+  const first = matches[0]
+  if (first === undefined) return null
+  if (matches.every((match) => match.strip === first.strip)) return first.strip
+  const named = [...matches]
+    .sort((a, b) => compareStrings(a.relPath, b.relPath))
+    .map((match) => `${match.relPath} (requires ${match.strip === '' ? 'no strip' : match.strip})`)
+    .join(', ')
+  throw new InstallFailure(`Archive binaries require differing strip prefixes: ${named}`)
+}
+
 export class InstallerService {
   /** Where this user's application data lives. */
   appSupportDirectory: AppSupportDirectory
@@ -755,6 +868,9 @@ export class InstallerService {
   /** Parent directory appFolder installs extract under; `/opt` in production. */
   readonly appFolderRoot: string
 
+  /** Prefix for collision-preflight lstat lookups; '' (real root) in production. */
+  private readonly rootFilesystemRoot: string
+
   private readonly debugLog: DebugLog
   private readonly spawnDetached: DetachedSpawner
   private readonly launchExitGraceMs: number
@@ -784,6 +900,7 @@ export class InstallerService {
     this.privilegedHelperPath = options.privilegedHelperPath ?? AUTOPACX_HELPER_PATH
     this.helperInstalled = options.helperInstalled ?? (() => fileExists(this.privilegedHelperPath))
     this.appFolderRoot = options.appFolderRoot ?? '/opt'
+    this.rootFilesystemRoot = options.rootFilesystemRoot ?? ''
     this.aptQueue = options.aptQueue ?? defaultAptQueue
     this.aptLockRetryDelay = options.aptLockRetryDelay
   }
@@ -1175,12 +1292,17 @@ export class InstallerService {
   }
 
   /**
-   * Installs an application bundle into `/opt/<folderName>`.
+   * Installs an application bundle.
+   *
+   * A triggered archive (REQ-072, `stripPrefix !== null`) is placed at the
+   * filesystem root through `appfolder-root-install`, returning the manifest of
+   * files it owns; a non-trigger archive keeps the legacy `/opt/<folderName>`
+   * whole-tree install byte-identically.
    *
    * The archive is extracted into a throwaway temp dir only to enumerate its
-   * executables and read a shipped `.desktop` entry. The privileged extraction
-   * into `/opt` is performed by the helper from the original download, so this
-   * process never copies user-writable content into a root-owned tree.
+   * executables and read a shipped `.desktop` entry. The privileged placement
+   * is performed by the helper from the original download, so this process
+   * never copies user-writable content into a root-owned tree.
    */
   private async installAppFolder(
     filePath: string,
@@ -1189,15 +1311,6 @@ export class InstallerService {
     // Validation comes first: `folderName` becomes a segment of a root-owned
     // path, so nothing may be extracted or executed before it is known safe.
     const folderName = InstallerService.folderNameOrThrow(options.folderName)
-    const destDir = InstallerService.appFolderDestination(
-      options.targetPath,
-      folderName,
-      this.appFolderRoot
-    )
-    // An existing destination AutoPacX did not create must not be written into:
-    // doing so would clobber another vendor's tree or adopt an orphan. Refuse
-    // before extracting or asking for privileges.
-    await InstallerService.assertAppFolderDestinationManaged(destDir)
     // The downloaded artifact is re-verified before it is read or extracted, so
     // a file swapped on disk after download is never turned into a root install.
     await this.verifyDownloadUnchanged(filePath)
@@ -1208,24 +1321,74 @@ export class InstallerService {
       tempDir = await fs.mkdtemp(path.join(tmpdir(), 'autopacx_appfolder_'))
       await this.extractArchive(filePath, tempDir)
 
-      const binaries = await this.collectBinaries(await listExtractedEntries(tempDir))
-      if (binaries.length === 0) {
+      const entries = await listExtractedEntries(tempDir)
+      const archiveBinaries = await this.collectBinaries(entries)
+      if (archiveBinaries.length === 0) {
         throw new InstallFailure('No executable binary found in archive')
       }
+      // REQ-072: position-only detection returns the strip to apply. Transform
+      // only when the strip is non-empty; '' is the triggered identity and
+      // null keeps the legacy layout.
+      const stripPrefix = detectAppFolderStripPrefix(archiveBinaries)
+      const binaries =
+        stripPrefix == null || stripPrefix === ''
+          ? archiveBinaries
+          : archiveBinaries
+              .filter((relPath) => relPath.startsWith(`${stripPrefix}/`))
+              .map((relPath) => relPath.slice(stripPrefix.length + 1))
+      const requested = InstallerService.mapRequestedBinaries(
+        options.selectedBinaries ?? null,
+        stripPrefix,
+        binaries
+      )
       const selected = InstallerService.resolveSelectedBinaries(
         binaries,
-        options.selectedBinaries ?? null,
+        requested,
         options.selectionFromRecord ?? false
       )
       const primary = selected[0]
       if (primary === undefined) throw new InstallFailure('No executable binary found in archive')
 
+      const previousLayout = InstallerService.classifyPreviousLayout(options, folderName)
       const desktopDest = path.posix.join('/usr/share/applications', `${folderName}.desktop`)
+
+      if (stripPrefix !== null) {
+        return await this.installRootPlacedAppFolder({
+          filePath,
+          options,
+          folderName,
+          stripPrefix,
+          entries,
+          selected,
+          primary,
+          desktopDest,
+          tempDir,
+          previousLayout
+        })
+      }
+
+      // Legacy branch (stripPrefix === null): the /opt/<folder> install stays
+      // byte-identical, down to its helper verb and argv layout.
+      const destDir = InstallerService.appFolderDestination(
+        options.targetPath,
+        folderName,
+        this.appFolderRoot
+      )
+      // An existing destination AutoPacX did not create must not be written into:
+      // doing so would clobber another vendor's tree or adopt an orphan.
+      await InstallerService.assertAppFolderDestinationManaged(destDir)
+
       stagedDesktop = await this.stageDesktopEntry(tempDir, folderName, primary)
       const symlinkPairs = InstallerService.appFolderSymlinkPairs(folderName, selected)
       // Every second element of the argv pairs is a link this install creates;
       // returning them lets the record carry the exact on-disk truth.
       const linkPaths = symlinkPairs.filter((_, index) => index % 2 === 1)
+
+      if (previousLayout === 'root') {
+        const capability = probeRootFollowCapability({ helperPath: this.privilegedHelperPath })
+        if (!capability.supported) throw new InstallFailure(capability.message)
+        await this.cleanupPreviousRootLayout(options)
+      }
 
       // REQ-036: ONE privileged call does the extraction, the symlinks and the
       // desktop entry; each path is validated by both sides before it runs.
@@ -1234,6 +1397,7 @@ export class InstallerService {
         destDir,
         stagedDesktop,
         desktopDest,
+        stripPrefix ?? '',
         ...symlinkPairs
       ])
 
@@ -1257,6 +1421,313 @@ export class InstallerService {
         }
       }
     }
+  }
+
+  /**
+   * Root-placement branch (REQ-072): preflight every target, probe the helper,
+   * remove a stale legacy layout when switching, then place the stripped
+   * remainder at the filesystem root.
+   */
+  private async installRootPlacedAppFolder(params: {
+    readonly filePath: string
+    readonly options: InstallPackageOptions
+    readonly folderName: string
+    readonly stripPrefix: string
+    readonly entries: readonly ExtractedEntry[]
+    readonly selected: readonly string[]
+    readonly primary: string
+    readonly desktopDest: string
+    readonly tempDir: string
+    readonly previousLayout: PreviousLayout
+  }): Promise<InstallResult> {
+    const {
+      filePath,
+      options,
+      folderName,
+      stripPrefix,
+      entries,
+      selected,
+      primary,
+      desktopDest,
+      tempDir,
+      previousLayout
+    } = params
+
+    // Q-ROOT-5: a triggered (root-placed) archive is preflighted target by
+    // target before any helper call, so a system-owned, protected, cross-app,
+    // symlink, untracked or out-of-root sibling target is refused rather than
+    // silently written or falling back to the legacy /opt layout.
+    const targetPaths = InstallerService.rootPlacementTargets(entries, stripPrefix, desktopDest)
+    await InstallerService.assertRootPlacementCollisionFree(targetPaths, {
+      manifestProvider: options.manifestProvider,
+      overwriteUntracked: options.overwriteUntracked ?? false,
+      rootPrefix: this.rootFilesystemRoot
+    })
+
+    // The root verbs only exist in a newer helper; probe before any pkexec so
+    // an old helper is a typed refusal, never a silent legacy fallback.
+    const capability = probeRootFollowCapability({ helperPath: this.privilegedHelperPath })
+    if (!capability.supported) throw new InstallFailure(capability.message)
+
+    let stagedDesktop: string | null = null
+    try {
+      stagedDesktop = await this.stageDesktopEntry(tempDir, folderName, primary, '/')
+
+      if (previousLayout === 'legacy') {
+        await this.cleanupPreviousLegacyLayout(options, folderName)
+      }
+
+      // Generated from the extracted tree after strip. File entries only:
+      // createdDirs is the single source for directory pruning.
+      const installedManifest: InstalledManifestEntry[] = targetPaths.map((target) => ({
+        path: target,
+        kind: 'file'
+      }))
+      const createdDirs = await InstallerService.rootCreatedDirs(
+        targetPaths,
+        this.rootFilesystemRoot
+      )
+      const members = InstallerService.rootPlacementMembers(entries, stripPrefix)
+
+      try {
+        await this.runPrivileged('appfolder-root-install', [
+          filePath,
+          stagedDesktop,
+          desktopDest,
+          stripPrefix,
+          ...members.map((member) => `file:${member}`)
+        ])
+      } catch (error) {
+        // A failed placement leaves the manifest unpersisted; keep the helper's
+        // diagnostic text but surface it as a typed install failure.
+        throw new InstallFailure(error instanceof Error ? error.message : String(error))
+      }
+
+      await this.deleteTempDownload(filePath)
+      return {
+        launchCommand: path.posix.join('/', primary),
+        packageName: null,
+        selectedBinaries: selected,
+        linkPaths: [],
+        installedManifest,
+        createdDirs
+      }
+    } finally {
+      if (stagedDesktop != null) await this.removeIfPresent(stagedDesktop)
+    }
+  }
+
+  /**
+   * Pinned layout truth table:
+   * - prevIsRoot: the previous manifest is non-empty;
+   * - prevIsLegacy: manifest empty, complete, and either the launch command is
+   *   under `/opt/<folder>/` or the `/opt/<folder>` anchor is present with a
+   *   null launch command;
+   * - a root-implied previous layout with an empty or incomplete manifest is a
+   *   typed refusal before any removal, since its orphaned files cannot be
+   *   safely pruned.
+   */
+  private static classifyPreviousLayout(
+    options: InstallPackageOptions,
+    folderName: string
+  ): PreviousLayout {
+    const hasPrevious =
+      options.previousManifest !== undefined ||
+      options.previousManifestIncomplete !== undefined ||
+      options.previousTargetPath !== undefined ||
+      options.previousLaunchCommand !== undefined ||
+      options.previousCreatedDirs !== undefined ||
+      options.previousLinkPaths !== undefined
+    if (!hasPrevious) return 'none'
+
+    if (options.previousManifestIncomplete === true) {
+      throw new InstallFailure(
+        `Refusing to update ${folderName}: the previous install manifest is incomplete ` +
+          'and cannot be safely removed.'
+      )
+    }
+
+    const manifest = options.previousManifest ?? []
+    if (manifest.length > 0) return 'root'
+
+    const launch = options.previousLaunchCommand?.trim() || null
+    const anchorFolder = InstallerService.anchorFolder(options.previousTargetPath)
+    const folder = anchorFolder ?? folderName
+    const launchUnderOpt =
+      launch !== null &&
+      (launch === `/opt/${folder}` || launch.startsWith(`/opt/${folder}/`))
+    if (launchUnderOpt || (anchorFolder !== null && launch === null)) return 'legacy'
+
+    throw new InstallFailure(
+      `Refusing to update ${folderName}: the previous root-placed install has no ` +
+        'recorded manifest and cannot be safely removed.'
+    )
+  }
+
+  /** The folder segment of a persisted `/opt/<folder>` virtual anchor, or null. */
+  private static anchorFolder(targetPath: string | null | undefined): string | null {
+    const stored = targetPath?.trim() ?? ''
+    if (!stored.startsWith('/opt/')) return null
+    const segment = stored.slice('/opt/'.length)
+    if (!PACKAGE_NAME_PATTERN.test(segment) || segment.includes('..')) return null
+    return segment
+  }
+
+  /** Removes a stale legacy `/opt/<folder>` layout before placing root files. */
+  private async cleanupPreviousLegacyLayout(
+    options: InstallPackageOptions,
+    folderName: string
+  ): Promise<void> {
+    const folder = InstallerService.anchorFolder(options.previousTargetPath) ?? folderName
+    const destDir = path.posix.join('/opt', folder)
+    const desktopDest = path.posix.join('/usr/share/applications', `${folder}.desktop`)
+    const links =
+      options.previousLinkPaths != null && options.previousLinkPaths.length > 0
+        ? [...options.previousLinkPaths]
+        : [path.posix.join('/usr/bin', folder)]
+    await this.runPrivileged('appfolder-remove', [destDir, desktopDest, ...links])
+  }
+
+  /** Removes a stale root layout from its tracked manifest and created dirs. */
+  private async cleanupPreviousRootLayout(options: InstallPackageOptions): Promise<void> {
+    const args = InstallerService.rootRemoveArgs(
+      options.previousManifest ?? [],
+      options.previousCreatedDirs ?? []
+    )
+    if (args.length === 0) return
+    await this.runPrivileged('appfolder-root-remove', args)
+  }
+
+  /**
+   * `appfolder-root-remove` argv grouped file:, link:, dir: in that order, with
+   * dirs deepest-first. Manifest entries never contribute dir targets; only
+   * `createdDirs` does. `extraFiles` adds tracked desktop entries that a
+   * persisted manifest may not carry, without duplicating one already listed.
+   */
+  private static rootRemoveArgs(
+    manifest: readonly InstalledManifestEntry[],
+    createdDirs: readonly string[],
+    extraFiles: readonly string[] = []
+  ): string[] {
+    const filePaths = new Set(
+      manifest.filter((entry) => entry.kind === 'file').map((entry) => entry.path)
+    )
+    for (const extra of extraFiles) filePaths.add(extra)
+    const files = [...filePaths].sort(compareStrings).map((filePath) => `file:${filePath}`)
+    const links = manifest
+      .filter((entry) => entry.kind === 'link')
+      .map((entry) => `link:${entry.path}`)
+      .sort(compareStrings)
+    const dirs = [...new Set(createdDirs)]
+      .sort(
+        (left, right) =>
+          directoryDepth(right) - directoryDepth(left) || compareStrings(left, right)
+      )
+      .map((dir) => `dir:${dir}`)
+    return [...files, ...links, ...dirs]
+  }
+
+  /**
+   * Parent directories a root placement will create: each target's missing
+   * parents up to (never including) a SYSTEM_INSTALL_ROOTS entry or a top-level
+   * dir, checked with lstat before the placement is privileged. Deepest-first.
+   */
+  private static async rootCreatedDirs(
+    targetPaths: readonly string[],
+    rootPrefix: string
+  ): Promise<string[]> {
+    const installRoots = new Set<string>(SYSTEM_INSTALL_ROOTS)
+    const missing = new Set<string>()
+    for (const target of targetPaths) {
+      let dir = path.posix.dirname(target)
+      while (dir !== '/' && dir.length > 0) {
+        // Never list an install root itself, and never climb above the floor.
+        if (installRoots.has(dir) || directoryDepth(dir) < 2) break
+        if (missing.has(dir)) {
+          dir = path.posix.dirname(dir)
+          continue
+        }
+        const physical = rootPrefix.length > 0 ? path.join(rootPrefix, dir) : dir
+        if ((await lstatOrNull(physical)) != null) break
+        missing.add(dir)
+        dir = path.posix.dirname(dir)
+      }
+    }
+    return [...missing].sort(
+      (left, right) => directoryDepth(right) - directoryDepth(left) || compareStrings(left, right)
+    )
+  }
+
+  /**
+   * Archive-relative pre-strip regular-file members handed to
+   * `appfolder-root-install`: every regular file for the bare identity strip,
+   * only the stripped wrapper's remainder otherwise. Sorted for determinism.
+   */
+  private static rootPlacementMembers(
+    entries: readonly ExtractedEntry[],
+    stripPrefix: string
+  ): string[] {
+    const prefix = stripPrefix === '' ? null : `${stripPrefix}/`
+    const members = new Set<string>()
+    for (const entry of entries) {
+      if (!entry.regularFile) continue
+      if (prefix !== null && !entry.relativePath.startsWith(prefix)) continue
+      members.add(entry.relativePath)
+    }
+    return [...members].sort(compareStrings)
+  }
+
+  /**
+   * Root-joined target paths a triggered archive places (Q-ROOT-5): the
+   * desktop entry plus every regular archive member after the strip transform
+   * (`''` is the identity). Non-regular members are dropped by the helper, so
+   * they are not placement targets.
+   */
+  private static rootPlacementTargets(
+    entries: readonly ExtractedEntry[],
+    stripPrefix: string,
+    desktopDest: string
+  ): string[] {
+    const targets = new Set<string>([desktopDest])
+    const prefix = stripPrefix === '' ? null : `${stripPrefix}/`
+    for (const entry of entries) {
+      if (!entry.regularFile) continue
+      let relPath = entry.relativePath
+      if (prefix !== null) {
+        if (!relPath.startsWith(prefix)) continue
+        relPath = relPath.slice(prefix.length)
+      }
+      if (relPath.length === 0) continue
+      targets.add(path.posix.join('/', relPath))
+    }
+    return [...targets].sort(compareStrings)
+  }
+
+  /** Runs the collision preflight and throws a typed refusal naming every path. */
+  private static async assertRootPlacementCollisionFree(
+    targetPaths: readonly string[],
+    options: {
+      readonly manifestProvider?: ManifestProvider
+      readonly overwriteUntracked: boolean
+      readonly rootPrefix: string
+    }
+  ): Promise<void> {
+    const result = await collisionPreflight(targetPaths, {
+      ...options,
+      installRoots: ROOT_PLACEMENT_INSTALL_ROOTS
+    })
+    if (result.ok) return
+    const details = result.collisions
+      .map((collision) =>
+        collision.owner != null
+          ? `${collision.path} (${collision.reason}, owned by ${collision.owner})`
+          : `${collision.path} (${collision.reason})`
+      )
+      .join(', ')
+    throw new InstallFailure(
+      `Refusing to install: ${result.collisions.length} target path(s) collide: ${details}`,
+      { code: result.collisions[0]?.reason, collisions: result.collisions }
+    )
   }
 
   /**
@@ -1329,6 +1800,31 @@ export class InstallerService {
   }
 
   /**
+   * REQ-071: maps a requested selection onto the stripped archive binaries.
+   * A record from a legacy nested install names `opt/<folder>/usr/bin/<elf>`,
+   * while a record from a stripped install already names `usr/bin/<elf>`.
+   * Keeping the verbatim rel first and only stripping the prefix on a miss lets
+   * both forms match, so the record's primary survives an update instead of
+   * falling through to resolveSelectedBinaries' re-select-all fallback. Only a
+   * null strip (legacy) bypasses the mapping; `''` is the identity trigger and
+   * every band matches verbatim.
+   */
+  private static mapRequestedBinaries(
+    requested: readonly string[] | null,
+    stripPrefix: string | null,
+    binaries: readonly string[]
+  ): readonly string[] | null {
+    if (requested == null || stripPrefix == null) return requested
+    const prefix = `${stripPrefix}/`
+    return requested.map((relPath) => {
+      if (binaries.includes(relPath)) return relPath
+      if (!relPath.startsWith(prefix)) return relPath
+      const stripped = relPath.slice(prefix.length)
+      return binaries.includes(stripped) ? stripped : relPath
+    })
+  }
+
+  /**
    * Resolves the executable list to install: the caller's selection when given
    * (validated against the archive), otherwise the archive's binaries.
    * Sorted archive order makes the first entry the primary (REQ-033).
@@ -1392,15 +1888,19 @@ export class InstallerService {
   /**
    * Writes the desktop entry the helper installs: the first shipped `*.desktop`
    * rewritten per REQ-032, or a minimal generated entry when none ships.
+   * `installRoot` is the directory the primary binary is placed under:
+   * `/opt/<folder>` for the legacy layout and `/` for root placement, so the
+   * Exec targets the stripped primary relpath directly (REQ-072).
    * Staging the content as a file under the download roots keeps it out of the
    * helper's argv (SEC-006).
    */
   private async stageDesktopEntry(
     extractedDir: string,
     folderName: string,
-    primaryRelPath: string
+    primaryRelPath: string,
+    installRoot: string = path.posix.join('/opt', folderName)
   ): Promise<string> {
-    const execLine = `Exec=${path.posix.join('/opt', folderName, primaryRelPath)} %U`
+    const execLine = `Exec=${path.posix.join(installRoot, primaryRelPath)} %U`
     const shipped = await InstallerService.readShippedDesktopEntry(extractedDir)
     const content =
       shipped == null
@@ -1799,15 +2299,40 @@ export class InstallerService {
   }
 
   /**
-   * Uninstalls an appFolder app (REQ-037): the `/opt/<name>` tree, its desktop
-   * entry and every `/usr/bin` link the install created, all through ONE helper
-   * call. The folder comes from the record's `targetPath`; the links are the
-   * exact paths the install persisted, because a non-primary link's name
-   * depends on the archive that was installed and cannot be re-derived. A row
-   * installed before the link list existed falls back to the primary link only.
-   * The helper ignores missing paths, so uninstalling twice is safe.
+   * Uninstalls an appFolder app through a THREE-way branch keyed on the
+   * persisted manifest, never on `targetPath` alone (legacy and root records
+   * both carry the `/opt/<folder>` virtual anchor):
+   *
+   * 1. root-placed: a non-empty, valid AND complete manifest
+   *    (`manifestIncomplete === false`) is removed by ONE
+   *    `appfolder-root-remove` call built from its `file:`/`link:` entries,
+   *    `createdDirs` deepest-first, and the desktop entry. No `/opt` tree is
+   *    ever removed here.
+   * 2. manifest-less or corrupt records: when the manifest is empty or
+   *    incomplete and the record is not legacy-shaped, the install refuses
+   *    with a typed `MANIFEST_MISSING` failure naming conservative manual
+   *    cleanup paths, and issues no privileged call at all.
+   * 3. legacy `/opt/<folder>` records keep the existing `appfolder-remove`
+   *    tree removal byte-identical, including the `/usr/bin` links the install
+   *    persisted (a row from before `linkPaths` fell back to the primary link).
    */
   private async uninstallAppFolder(app: TrackedApp): Promise<void> {
+    const manifest = app.installedManifest
+    const manifestComplete =
+      app.manifestIncomplete !== true &&
+      manifest.every((entry) => InstallerService.isValidManifestEntry(entry))
+    if (manifest.length > 0 && manifestComplete) {
+      await this.removeRootPlacedAppFolder(app, manifest)
+      return
+    }
+    if (
+      app.installType === InstallType.appFolder &&
+      (manifest.length === 0 || !manifestComplete) &&
+      !InstallerService.isLegacyShaped(app)
+    ) {
+      throw InstallerService.manifestMissingFailure(app)
+    }
+
     const folderName = InstallerService.appFolderName(app)
     if (folderName == null) {
       throw new Error('Cannot uninstall this app: no installed path is stored for this app.')
@@ -1819,6 +2344,88 @@ export class InstallerService {
       path.posix.join('/usr/share/applications', `${folderName}.desktop`),
       ...links
     ])
+  }
+
+  /** Removes a root-placed app from its tracked manifest through one helper call. */
+  private async removeRootPlacedAppFolder(
+    app: TrackedApp,
+    manifest: readonly InstalledManifestEntry[]
+  ): Promise<void> {
+    const folderName = InstallerService.appFolderName(app)
+    const desktopDest =
+      folderName !== null
+        ? path.posix.join('/usr/share/applications', `${folderName}.desktop`)
+        : null
+    const args = InstallerService.rootRemoveArgs(
+      manifest,
+      app.createdDirs,
+      desktopDest !== null ? [desktopDest] : []
+    )
+    if (args.length === 0) return
+    await this.runPrivileged('appfolder-root-remove', args)
+  }
+
+  /** Whether one persisted manifest entry passed `fromMap` validation. */
+  private static isValidManifestEntry(entry: InstalledManifestEntry): boolean {
+    if (entry == null || typeof entry.path !== 'string') return false
+    if (!entry.path.startsWith('/') || entry.path.split('/').includes('..')) return false
+    return entry.kind === 'file' || entry.kind === 'dir' || entry.kind === 'link'
+  }
+
+  /**
+   * Whether a manifest-less record is shaped like a legacy `/opt/<folder>`
+   * install: its launch command points into `/opt/<folder>/`, or its target
+   * anchor is `/opt/<folder>` with a null launch command. A null launch
+   * command with a non-`/opt` anchor is not legacy-shaped and refuses instead.
+   */
+  private static isLegacyShaped(app: TrackedApp): boolean {
+    const launch = app.launchCommand?.trim() || null
+    const anchor = InstallerService.anchorFolder(app.targetPath)
+    if (anchor !== null && launch === null) return true
+    if (launch === null) return false
+    const folder = anchor ?? InstallerService.launchOptFolder(launch)
+    if (folder === null) return false
+    return launch === `/opt/${folder}` || launch.startsWith(`/opt/${folder}/`)
+  }
+
+  /** The first `/opt/<folder>` segment of a launch command, or null. */
+  private static launchOptFolder(launch: string): string | null {
+    const token = launch.split(/\s+/)[0] ?? ''
+    if (!token.startsWith('/opt/')) return null
+    const segment = token.slice('/opt/'.length).split('/')[0] ?? ''
+    if (!PACKAGE_NAME_PATTERN.test(segment) || segment.includes('..')) return null
+    return segment
+  }
+
+  /** Conservative paths a user can remove manually for a manifest-less record. */
+  private static manualCleanupPaths(app: TrackedApp): string[] {
+    const paths = new Set<string>()
+    const launch = app.launchCommand?.trim() ?? ''
+    if (launch.length > 0) {
+      const token = launch.split(/\s+/)[0] ?? ''
+      if (token.startsWith('/') && !token.split('/').includes('..')) paths.add(token)
+    }
+    for (const binary of app.selectedBinaries) {
+      const relative = binary.trim().replace(/^\/+/, '')
+      if (relative.length === 0 || relative.split('/').includes('..')) continue
+      paths.add(path.posix.join('/', relative))
+    }
+    return [...paths].sort(compareStrings)
+  }
+
+  /** Typed refusal for a manifest-less or incomplete root-placed record. */
+  private static manifestMissingFailure(app: TrackedApp): InstallFailure {
+    const cleanupPaths = InstallerService.manualCleanupPaths(app)
+    const state = app.manifestIncomplete ? 'incomplete' : 'missing'
+    const cleanup =
+      cleanupPaths.length > 0
+        ? `Remove the files it installed manually: ${cleanupPaths.join(', ')}.`
+        : 'No installed file list is stored; remove any files it installed manually.'
+    return new InstallFailure(
+      `Cannot uninstall ${app.displayName}: its install manifest is ${state}, so the ` +
+        `installed files cannot be removed safely. ${cleanup}`,
+      { code: 'MANIFEST_MISSING' }
+    )
   }
 
   /**
@@ -2499,6 +3106,11 @@ async function sha256File(filePath: string): Promise<string> {
 /** Locale-independent string ordering, so sorted choices never depend on the host. */
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
+}
+
+/** Number of non-empty path segments (`/` is 0, `/usr` is 1). */
+function directoryDepth(candidate: string): number {
+  return candidate.split('/').filter((segment) => segment.length > 0).length
 }
 
 /**

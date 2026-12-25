@@ -52,6 +52,10 @@ export interface FixtureArchiveEntry {
   /** Whether extracted copies carry an execute bit. */
   readonly mode?: number
   readonly modified?: Date
+  /** POSIX tar typeflag; defaults to a regular file (`'0'`). */
+  readonly type?: string
+  /** Symlink target for a `'2'` tar member. */
+  readonly linkname?: string
 }
 
 /** What to build. `tarball` shells out to an allowlisted tool; the rest is written here. */
@@ -200,7 +204,9 @@ const TAR_BLOCK = 512
 function buildTar(entries: readonly FixtureArchiveEntry[]): Uint8Array {
   const chunks: Buffer[] = []
   for (const entry of entries) {
-    const body = toBuffer(entry.content)
+    const type = entry.type ?? '0'
+    // Only a regular file carries a body; a symlink or special member is size 0.
+    const body = type === '0' ? toBuffer(entry.content) : Buffer.alloc(0)
     const header = Buffer.alloc(TAR_BLOCK)
     writeString(header, entry.path, 0, 100)
     writeOctal(header, entry.mode ?? 0o644, 100, 8)
@@ -213,7 +219,8 @@ function buildTar(entries: readonly FixtureArchiveEntry[]): Uint8Array {
       136,
       12
     )
-    header[156] = 0x30 // '0': a regular file
+    header[156] = type.charCodeAt(0)
+    if (entry.linkname !== undefined) writeString(header, entry.linkname, 157, 100)
     writeString(header, 'ustar\0', 257, 6)
     writeString(header, '00', 263, 2)
     // Checksum is computed with the field itself filled with spaces.

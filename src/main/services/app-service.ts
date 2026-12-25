@@ -6,6 +6,7 @@ import { access, stat } from 'node:fs/promises'
 import type { AddAppInput, InstallOptions } from '@core/api'
 import { InstallType } from '@core/models/install-type'
 import { TrackedApp } from '@core/models/tracked-app'
+import type { ManifestProvider } from './install-location'
 import type { ExternalCheckerLike, InstallerLike } from './ports'
 import { PACKAGE_NAME_PATTERN } from './privileged-helper'
 import { projectReferenceFor, type ReleaseSourceRegistry } from './release-source'
@@ -262,20 +263,52 @@ export class AppService {
     const installType = routesArchiveToFileTarget ? InstallType.binary : type
 
     const file = await installer.downloadFile(downloadUrl, packageName)
+    // Q-ROOT-5: the installer never reads the repository directly. This app's
+    // stored manifest and every tracked app's manifest come from the repository
+    // at preflight time so a concurrent edit is reflected.
+    const manifestProvider: ManifestProvider = async () => {
+      const apps = await repo.listApps()
+      const stored = apps.find((candidate) => candidate.id === app.id) ?? app
+      return {
+        own: [...stored.installedManifest],
+        all: apps.map((candidate) => [...candidate.installedManifest])
+      }
+    }
     // An appFolder install needs /opt/<name> on every run, and an update
     // re-runs install with no options, so the stored folder and primary binary
     // stand in for the original choice. Only an app-folder install carries
     // these, so the binary/deb call keeps its original two-field shape.
     const appFolderOptions = appFolderInstallOptions(options, app, installType)
+    // The previous appFolder layout drives cleanup on a layout switch (legacy
+    // /opt tree <-> root placement). Only an installed appFolder record has a
+    // previous layout; a never-installed row must not be classified as one.
+    const previousLayout =
+      installType === InstallType.appFolder &&
+      app.installType === InstallType.appFolder &&
+      app.isInstalled
+        ? {
+            previousManifest: [...app.installedManifest],
+            previousManifestIncomplete: app.manifestIncomplete,
+            previousTargetPath: app.targetPath,
+            previousLaunchCommand: app.launchCommand,
+            previousCreatedDirs: [...app.createdDirs],
+            previousLinkPaths: [...app.linkPaths]
+          }
+        : {}
     const result = await installer.installPackage(file, installType, {
       targetPath,
       binaryName: options.binaryName ?? null,
+      ...(installType === InstallType.appFolder ? { manifestProvider } : {}),
+      ...previousLayout,
       ...(appFolderOptions ?? {})
     })
 
-    // An appFolder install is anchored by `/opt/<folderName>`, the folder the
-    // helper extracted into — NOT `targetPath`, which is the binary target and
-    // must be null here. The selection the installer actually linked is stored
+    // An appFolder install is anchored by `/opt/<folderName>`: the extraction
+    // folder for a legacy install, and a VIRTUAL anchor for a root-placed one
+    // (whose files live at `/`) so update/uninstall still recover the folder
+    // when `launchCommand` is root-absolute (`/usr/bin/<elf>`). NOT `targetPath`,
+    // which is the binary target and must be null here. The selection the
+    // installer actually linked is stored
     // too, and so is the exact list of links it created: an uninstall passes
     // those paths verbatim, because a non-primary link's name is derived from
     // the archive and cannot be re-derived from the record later.
@@ -297,6 +330,11 @@ export class AppService {
         : []
     const linkPaths =
       installType === InstallType.appFolder ? [...(result.linkPaths ?? [])] : []
+    // A root-placed install returns its manifest and created dirs; a legacy
+    // appFolder install returns neither, which clears any stale root state on a
+    // root->legacy layout switch. A freshly persisted manifest is complete.
+    const installedManifest = [...(result.installedManifest ?? [])]
+    const createdDirs = [...(result.createdDirs ?? [])]
 
     const updated = app.copyWith({
       installedVersion: tagName,
@@ -306,6 +344,9 @@ export class AppService {
       targetPath: persistTargetPath,
       selectedBinaries,
       linkPaths,
+      installedManifest,
+      createdDirs,
+      manifestIncomplete: false,
       latestReleaseDate: publishedAt ?? app.latestReleaseDate,
       lastChecked: new Date()
     })
@@ -524,7 +565,10 @@ export class AppService {
       app.packageName === null &&
       app.targetPath === null &&
       app.selectedBinaries.length === 0 &&
-      app.linkPaths.length === 0
+      app.linkPaths.length === 0 &&
+      app.installedManifest.length === 0 &&
+      app.createdDirs.length === 0 &&
+      !app.manifestIncomplete
     ) {
       return null
     }
@@ -539,6 +583,9 @@ export class AppService {
       targetPath: null,
       selectedBinaries: null,
       linkPaths: null,
+      installedManifest: null,
+      createdDirs: null,
+      manifestIncomplete: false,
       lastChecked: new Date()
     })
   }
@@ -706,6 +753,9 @@ export class AppService {
       targetPath: null,
       selectedBinaries: null,
       linkPaths: null,
+      installedManifest: null,
+      createdDirs: null,
+      manifestIncomplete: false,
       lastChecked: new Date()
     })
     await repo.updateApp(updated)
@@ -772,7 +822,10 @@ export class AppService {
         app.copyWith({
           targetPath: storedTargetFolder(app.targetPath) != null ? null : undefined,
           selectedBinaries: null,
-          linkPaths: null
+          linkPaths: null,
+          installedManifest: null,
+          createdDirs: null,
+          manifestIncomplete: false
         })
       )
       return

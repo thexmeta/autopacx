@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { InstallType } from '@core/models/install-type'
 import { Release, ReleaseAsset } from '@core/models/release'
-import { TrackedApp } from '@core/models/tracked-app'
+import { TrackedApp, type InstalledManifestEntry } from '@core/models/tracked-app'
 import { AppService, RECONCILE_CONCURRENCY } from './app-service'
 import type { HttpClient, HttpResponse } from './http'
 import type { ExternalCheckerLike, GitHubLike, InstallerLike, TrackedStoreLike } from './ports'
@@ -91,6 +91,7 @@ function makeService(
   init: { apps?: TrackedApp[]; sourceforge?: ReleaseSource; writeDelayMs?: number } = {}
 ) {
   let apps = [...(init.apps ?? [])]
+  const readApps = vi.fn(async () => [...apps])
   const writeApps = vi.fn(async (next: readonly TrackedApp[]) => {
     // The real repository is a read-modify-write of the whole list, so a write
     // delay widens the window in which concurrent writes would lose a row.
@@ -100,7 +101,7 @@ function makeService(
     apps = [...next]
   })
   const store: TrackedStoreLike = {
-    readApps: async () => [...apps],
+    readApps,
     writeApps,
     readDebPackages: async () => [],
     writeDebPackages: async () => undefined,
@@ -151,6 +152,7 @@ function makeService(
     external,
     sources,
     writeApps,
+    readApps,
     getApps: () => apps,
     findInstalledPackage,
     isExecutableOnPath,
@@ -2160,5 +2162,285 @@ describe('AppService.add / update / remove', () => {
     expect(persisted?.targetPath).toBe('/usr/local/bin/app')
     expect(persisted?.selectedBinaries).toEqual([])
     expect(persisted?.linkPaths).toEqual([])
+  })
+})
+
+describe('AppService manifest persistence and virtual anchor', () => {
+  const rootManifest: InstalledManifestEntry[] = [
+    { path: '/usr/bin/photo', kind: 'file' },
+    { path: '/usr/share/applications/photo-app.desktop', kind: 'file' }
+  ]
+  const rootCreatedDirs = ['/usr/share/applications']
+
+  /** Mocks the release + download + installer flow for an appFolder archive. */
+  function mockAppFolderRelease(
+    h: ReturnType<typeof makeService>,
+    result: {
+      launchCommand: string | null
+      packageName: string | null
+      selectedBinaries?: readonly string[]
+      installedManifest?: readonly InstalledManifestEntry[]
+      createdDirs?: readonly string[]
+    }
+  ): void {
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'app.tar.gz',
+      downloadUrl: 'https://example.com/app.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.tar.gz')
+    vi.mocked(h.installer.installPackage).mockResolvedValue(result)
+  }
+
+  it('persists installed_manifest and created_dirs from a root-placed InstallResult', async () => {
+    const app = trackedApp({ installType: InstallType.appFolder })
+    const h = makeService({ apps: [app] })
+    mockAppFolderRelease(h, {
+      launchCommand: '/usr/bin/photo',
+      packageName: null,
+      selectedBinaries: ['usr/bin/photo'],
+      installedManifest: rootManifest,
+      createdDirs: rootCreatedDirs
+    })
+
+    const updated = await h.service.install(app, { folderName: 'photo-app' })
+
+    expect(updated.installedManifest).toEqual(rootManifest)
+    expect(updated.createdDirs).toEqual(rootCreatedDirs)
+    const stored = h.getApps()[0]
+    expect(stored?.installedManifest).toEqual(rootManifest)
+    expect(stored?.createdDirs).toEqual(rootCreatedDirs)
+  })
+
+  it('clears installed_manifest and created_dirs on uninstall', async () => {
+    const app = trackedApp({
+      installedVersion: 'v1.0.0',
+      installType: InstallType.appFolder,
+      launchCommand: '/usr/bin/photo',
+      targetPath: '/opt/photo-app',
+      installedManifest: rootManifest,
+      createdDirs: rootCreatedDirs
+    })
+    const h = makeService({ apps: [app] })
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue('/usr/bin/photo')
+
+    await h.service.uninstallApp(app)
+
+    const stored = h.getApps()[0]
+    expect(stored?.installedManifest).toEqual([])
+    expect(stored?.createdDirs).toEqual([])
+    expect(stored?.installType).toBeNull()
+    expect(stored?.targetPath).toBeNull()
+  })
+
+  it('clears installed_manifest and created_dirs when the edit leaves appFolder', async () => {
+    const stored = trackedApp({
+      id: 1,
+      installedVersion: null,
+      installType: InstallType.appFolder,
+      targetPath: '/opt/photo-app',
+      installedManifest: rootManifest,
+      createdDirs: rootCreatedDirs
+    })
+    const h = makeService({ apps: [stored] })
+
+    await h.service.update(stored.copyWith({ installType: InstallType.binary }))
+
+    const persisted = h.getApps()[0]
+    expect(persisted?.installType).toBe(InstallType.binary)
+    expect(persisted?.installedManifest).toEqual([])
+    expect(persisted?.createdDirs).toEqual([])
+    expect(persisted?.targetPath).toBeNull()
+  })
+
+  it('clears installed_manifest and created_dirs when reconcile clears a stale row', async () => {
+    const stale = trackedApp({
+      id: 1,
+      installedVersion: '1.0.0',
+      installType: InstallType.appFolder,
+      launchCommand: '/usr/bin/photo',
+      targetPath: '/opt/photo-app',
+      installedManifest: rootManifest,
+      createdDirs: rootCreatedDirs
+    })
+    const h = makeService({ apps: [stale] })
+    vi.mocked(h.resolveLaunchCommand).mockResolvedValue(null)
+    vi.mocked(h.findInstalledPackage).mockResolvedValue(null)
+
+    await h.service.reconcileInstallState()
+
+    const cleared = h.getApps()[0]
+    expect(cleared?.installedManifest).toEqual([])
+    expect(cleared?.createdDirs).toEqual([])
+    expect(cleared?.targetPath).toBeNull()
+    expect(cleared?.installType).toBeNull()
+  })
+
+  it('keeps install_type=appFolder, /usr/bin launchCommand and /opt virtual anchor for a root placement', async () => {
+    const app = trackedApp({ installType: InstallType.appFolder })
+    const h = makeService({ apps: [app] })
+    mockAppFolderRelease(h, {
+      launchCommand: '/usr/bin/photo',
+      packageName: null,
+      selectedBinaries: ['usr/bin/photo'],
+      installedManifest: rootManifest,
+      createdDirs: rootCreatedDirs
+    })
+
+    const updated = await h.service.install(app, { folderName: 'photo-app' })
+
+    expect(updated.installType).toBe(InstallType.appFolder)
+    expect(updated.launchCommand).toBe('/usr/bin/photo')
+    expect(updated.targetPath).toBe('/opt/photo-app')
+    expect(h.getApps()[0]?.targetPath).toBe('/opt/photo-app')
+  })
+
+  it('persists install_type=appFolder and launchCommand /usr/bin/bar for root-placed zip and tar records', async () => {
+    for (const assetName of ['app.zip', 'app.tar.gz'] as const) {
+      const app = trackedApp()
+      const h = makeService({ apps: [app] })
+      vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+        release: release('v2.0.0'),
+        packageName: assetName,
+        downloadUrl: `https://example.com/${assetName}`,
+        releaseDate: null
+      })
+      vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+      vi.mocked(h.installer.downloadFile).mockResolvedValue(`/tmp/${assetName}`)
+      vi.mocked(h.installer.installPackage).mockResolvedValue({
+        launchCommand: '/usr/bin/bar',
+        packageName: null,
+        selectedBinaries: ['usr/bin/bar'],
+        installedManifest: [
+          { path: '/usr/bin/bar', kind: 'file' },
+          { path: '/usr/share/applications/foo.desktop', kind: 'file' }
+        ],
+        createdDirs: ['/usr/share/applications']
+      })
+
+      const updated = await h.service.install(app, { folderName: 'foo' })
+
+      expect(updated.installType, assetName).toBe(InstallType.appFolder)
+      expect(updated.launchCommand, assetName).toBe('/usr/bin/bar')
+      const stored = h.getApps()[0]
+      expect(stored?.installType, assetName).toBe(InstallType.appFolder)
+      expect(stored?.launchCommand, assetName).toBe('/usr/bin/bar')
+      expect(stored?.targetPath, assetName).toBe('/opt/foo')
+      expect(vi.mocked(h.installer.installPackage).mock.calls[0]?.[0], assetName).toBe(
+        `/tmp/${assetName}`
+      )
+      expect(vi.mocked(h.installer.installPackage).mock.calls[0]?.[1], assetName).toBe(
+        InstallType.appFolder
+      )
+    }
+  })
+
+  it('recovers the folderName from the virtual anchor on a root-placed update, not from launchCommand', async () => {
+    const app = trackedApp({ installType: InstallType.appFolder })
+    const h = makeService({ apps: [app] })
+    mockAppFolderRelease(h, {
+      launchCommand: '/usr/bin/photo',
+      packageName: null,
+      selectedBinaries: ['usr/bin/photo'],
+      installedManifest: rootManifest,
+      createdDirs: rootCreatedDirs
+    })
+    const installed = await h.service.install(app, { folderName: 'photo-app' })
+
+    mockAppFolderRelease(h, {
+      launchCommand: '/usr/bin/photo',
+      packageName: null,
+      selectedBinaries: ['usr/bin/photo'],
+      installedManifest: rootManifest,
+      createdDirs: rootCreatedDirs
+    })
+    await h.service.install(installed, {})
+
+    const forwarded = vi.mocked(h.installer.installPackage).mock.calls[1]?.[2]
+    // The anchor `/opt/photo-app` names the folder; `/usr/bin/photo` does not.
+    expect(forwarded?.folderName).toBe('photo-app')
+    expect(forwarded?.folderName).not.toBe('photo')
+    // The previous layout reaches the installer for switch cleanup.
+    expect(forwarded?.previousManifest).toEqual(rootManifest)
+    expect(forwarded?.previousTargetPath).toBe('/opt/photo-app')
+  })
+
+  it('falls back to the repo-derived folder name when a root-placed record has no anchor', async () => {
+    const app = trackedApp({
+      installType: InstallType.appFolder,
+      repoName: 'photo-repo',
+      launchCommand: '/usr/bin/photo'
+    })
+    const h = makeService({ apps: [app] })
+    mockAppFolderRelease(h, { launchCommand: '/usr/bin/photo', packageName: null })
+
+    await h.service.install(app, {})
+
+    const forwarded = vi.mocked(h.installer.installPackage).mock.calls[0]?.[2]
+    expect(forwarded?.folderName).toBe('photo-repo')
+  })
+
+  it('forwards the previous layout for a legacy appFolder update', async () => {
+    const app = trackedApp({
+      installedVersion: 'v1.0.0',
+      installType: InstallType.appFolder,
+      targetPath: '/opt/photo-app',
+      launchCommand: '/opt/photo-app/bin/photo',
+      linkPaths: ['/usr/bin/photo']
+    })
+    const h = makeService({ apps: [app] })
+    mockAppFolderRelease(h, {
+      launchCommand: '/usr/bin/photo',
+      packageName: null,
+      installedManifest: rootManifest,
+      createdDirs: rootCreatedDirs
+    })
+
+    await h.service.install(app, {})
+
+    const forwarded = vi.mocked(h.installer.installPackage).mock.calls[0]?.[2]
+    expect(forwarded?.previousManifest).toEqual([])
+    expect(forwarded?.previousManifestIncomplete).toBe(false)
+    expect(forwarded?.previousTargetPath).toBe('/opt/photo-app')
+    expect(forwarded?.previousLaunchCommand).toBe('/opt/photo-app/bin/photo')
+    expect(forwarded?.previousLinkPaths).toEqual(['/usr/bin/photo'])
+  })
+
+  it('supplies manifestProvider from TrackedRepository with own and all manifests', async () => {
+    const ownManifest: InstalledManifestEntry[] = [{ path: '/usr/bin/photo', kind: 'file' }]
+    const otherManifest: InstalledManifestEntry[] = [{ path: '/usr/bin/other', kind: 'file' }]
+    const stored = trackedApp({
+      id: 1,
+      installType: InstallType.appFolder,
+      installedManifest: ownManifest
+    })
+    const other = trackedApp({ id: 2, repoName: 'other', installedManifest: otherManifest })
+    const h = makeService({ apps: [stored, other] })
+    // The passed app differs from the repository record: the provider must read
+    // the stored manifest, not the caller's copy.
+    const passed = stored.copyWith({
+      installedManifest: [{ path: '/usr/bin/stale', kind: 'file' }]
+    })
+    let supplied: { own: readonly InstalledManifestEntry[]; all: readonly (readonly InstalledManifestEntry[])[] } | null =
+      null
+    vi.mocked(h.github.getLatestReleaseWithPackageInfo).mockResolvedValue({
+      release: release('v2.0.0'),
+      packageName: 'app.tar.gz',
+      downloadUrl: 'https://example.com/app.tar.gz',
+      releaseDate: null
+    })
+    vi.mocked(h.installer.identifyAssetType).mockReturnValue(InstallType.appFolder)
+    vi.mocked(h.installer.downloadFile).mockResolvedValue('/tmp/app.tar.gz')
+    vi.mocked(h.installer.installPackage).mockImplementation(async (_file, _type, options) => {
+      if (options?.manifestProvider != null) supplied = await options.manifestProvider()
+      return { launchCommand: '/usr/bin/photo', packageName: null }
+    })
+
+    await h.service.install(passed, { folderName: 'photo-app' })
+
+    expect(supplied).toEqual({ own: ownManifest, all: [ownManifest, otherManifest] })
+    expect(h.readApps).toHaveBeenCalled()
   })
 })

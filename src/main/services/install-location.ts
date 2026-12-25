@@ -3,10 +3,17 @@
 
 import { promises as fs } from 'node:fs'
 import * as path from 'node:path'
-import type { TrackedApp } from '@core/models/tracked-app'
+import type { InstalledManifestEntry, TrackedApp } from '@core/models/tracked-app'
 import { InstallType } from '@core/models/install-type'
-import { PACKAGE_NAME_PATTERN } from './privileged-helper'
+import {
+  PACKAGE_NAME_PATTERN,
+  PROTECTED_INSTALL_ROOTS,
+  PROTECTED_PACKAGE_MANAGER_BINARIES,
+  SYSTEM_INSTALL_ROOTS,
+  isUnderRoot
+} from './privileged-helper'
 import { runProcess } from './process-runner'
+import type { ProcessRunner } from './process-runner'
 
 export interface InstallLocationInit {
   readonly path: string
@@ -238,6 +245,180 @@ export class InstallLocationResolver {
       return false
     }
   }
+
+  /**
+   * Whether the exact file `absPath` belongs to an installed package, via
+   * `dpkg -S <file>` (Debian) falling back to `rpm -qf <file>` (RPM). Probes
+   * the file itself, never its parent directory, so a system-owned ELF cannot
+   * be misclassified as an untracked file. Never throws: a non-zero exit, a
+   * malformed result or a missing package tool all mean "not known to be
+   * package-owned".
+   */
+  static async isFileOwnedByPackage(
+    absPath: string,
+    runner: ProcessRunner = runProcess
+  ): Promise<boolean> {
+    try {
+      const res = await runner('dpkg', ['-S', absPath])
+      if (res == null || typeof res.exitCode !== 'number') return false
+      return res.exitCode === 0
+    } catch {
+      // dpkg is unavailable — fall through to rpm.
+    }
+    try {
+      const res = await runner('rpm', ['-qf', absPath])
+      if (res == null || typeof res.exitCode !== 'number') return false
+      return res.exitCode === 0
+    } catch {
+      return false
+    }
+  }
+}
+
+/** Machine-stable reason a root-placement target is refused (Q-ROOT-5). */
+export type CollisionCode =
+  | 'COLLISION_SYSTEM_PATH'
+  | 'COLLISION_PROTECTED_PATH'
+  | 'COLLISION_CROSS_APP'
+  | 'COLLISION_SYMLINK'
+  | 'COLLISION_TYPE_MISMATCH'
+  | 'COLLISION_UNTRACKED_PATH'
+  | 'COLLISION_OUTSIDE_ROOTS'
+
+/** One refused root-placement target. */
+export interface Collision {
+  readonly path: string
+  readonly reason: CollisionCode
+  readonly owner?: string
+}
+
+export interface CollisionPreflightResult {
+  readonly ok: boolean
+  readonly collisions: Collision[]
+}
+
+/** Installed-file ownership data supplied by the caller (never read from a store here). */
+export interface ManifestOwnership {
+  readonly own: readonly InstalledManifestEntry[]
+  readonly all: readonly (readonly InstalledManifestEntry[])[]
+}
+
+export type ManifestProvider = () => Promise<ManifestOwnership>
+
+export interface CollisionPreflightOptions {
+  /** Allow overwriting an existing untracked regular file (explicit user opt-in). */
+  readonly overwriteUntracked?: boolean
+  /** Supplies this app's manifest and every tracked app's manifest. */
+  readonly manifestProvider?: ManifestProvider
+  /** Explicit manifest inputs; take precedence over `manifestProvider` when given. */
+  readonly ownManifest?: readonly InstalledManifestEntry[]
+  /** Explicit all-manifests input; takes precedence over `manifestProvider` when given. */
+  readonly allManifests?: readonly (readonly InstalledManifestEntry[])[]
+  /**
+   * Optional on-disk prefix for the lstat lookup, '' in production. Logical
+   * (real root) target paths are still checked against the protected roots,
+   * allowed install roots and package-ownership probe; the prefix lets tests
+   * stage root-placement targets inside a temp tree without root.
+   */
+  readonly rootPrefix?: string
+  /** Allowed install roots; defaults to SYSTEM_INSTALL_ROOTS. */
+  readonly installRoots?: readonly string[]
+}
+
+function isProtectedCollisionPath(target: string): boolean {
+  if (PROTECTED_INSTALL_ROOTS.some((root) => isUnderRoot(root, target))) return true
+  return (PROTECTED_PACKAGE_MANAGER_BINARIES as readonly string[]).includes(target)
+}
+
+function physicalCollisionPath(target: string, rootPrefix: string): string {
+  if (rootPrefix.length === 0) return target
+  return path.posix.join(rootPrefix, target)
+}
+
+/**
+ * Q-ROOT-5 collision preflight for root-placed install targets.
+ *
+ * For every target path: missing paths and paths in this app's own manifest are
+ * allowed; protected roots/package-manager binaries, paths outside the allowed
+ * install roots, paths tracked by another app, system-package-owned paths,
+ * existing symlinks and type mismatches are always refused; an existing
+ * untracked regular file is refused unless `overwriteUntracked` is true.
+ *
+ * Path comparison is exact and case-sensitive (Linux byte paths: `Foo` and
+ * `foo` are different paths). Never throws for a single target; returns every
+ * collision so the caller can name all of them.
+ */
+export async function collisionPreflight(
+  targetPaths: readonly string[],
+  options: CollisionPreflightOptions = {}
+): Promise<CollisionPreflightResult> {
+  let own = options.ownManifest
+  let all = options.allManifests
+  if ((own === undefined || all === undefined) && options.manifestProvider !== undefined) {
+    const supplied = await options.manifestProvider()
+    own ??= supplied.own
+    all ??= supplied.all
+  }
+  const ownPaths = new Set((own ?? []).map((entry) => entry.path))
+  const otherPaths = new Set<string>()
+  for (const manifest of all ?? []) {
+    for (const entry of manifest) {
+      if (!ownPaths.has(entry.path)) otherPaths.add(entry.path)
+    }
+  }
+
+  const roots = options.installRoots ?? SYSTEM_INSTALL_ROOTS
+  const overwriteUntracked = options.overwriteUntracked ?? false
+  const rootPrefix = options.rootPrefix ?? ''
+  const collisions: Collision[] = []
+
+  for (const targetPath of targetPaths) {
+    if (isProtectedCollisionPath(targetPath)) {
+      collisions.push({ path: targetPath, reason: 'COLLISION_PROTECTED_PATH' })
+      continue
+    }
+    if (!roots.some((root) => isUnderRoot(root, targetPath))) {
+      collisions.push({ path: targetPath, reason: 'COLLISION_OUTSIDE_ROOTS' })
+      continue
+    }
+    const ownedByThisApp = ownPaths.has(targetPath)
+    if (!ownedByThisApp && otherPaths.has(targetPath)) {
+      collisions.push({ path: targetPath, reason: 'COLLISION_CROSS_APP' })
+      continue
+    }
+    if (await InstallLocationResolver.isFileOwnedByPackage(targetPath)) {
+      collisions.push({ path: targetPath, reason: 'COLLISION_SYSTEM_PATH' })
+      continue
+    }
+
+    const physical = physicalCollisionPath(targetPath, rootPrefix)
+    let stats
+    try {
+      stats = await fs.lstat(physical)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      // An unreadable target is not provably absent: refuse conservatively.
+      collisions.push({ path: targetPath, reason: 'COLLISION_UNTRACKED_PATH' })
+      continue
+    }
+    if (stats.isSymbolicLink()) {
+      // A link already tracked by this app is its own update; an untracked one
+      // is never followed or replaced.
+      if (!ownedByThisApp) collisions.push({ path: targetPath, reason: 'COLLISION_SYMLINK' })
+      continue
+    }
+    if (!stats.isFile()) {
+      // Root placement places regular files; an existing directory or special
+      // entry at the target is a type mismatch.
+      collisions.push({ path: targetPath, reason: 'COLLISION_TYPE_MISMATCH' })
+      continue
+    }
+    if (ownedByThisApp) continue
+    if (!overwriteUntracked)
+      collisions.push({ path: targetPath, reason: 'COLLISION_UNTRACKED_PATH' })
+  }
+
+  return { ok: collisions.length === 0, collisions }
 }
 
 /**

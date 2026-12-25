@@ -14,7 +14,7 @@ import {
   writeFile
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { TrackedApp } from '@core/models/tracked-app'
 import { InstallType } from '@core/models/install-type'
 import { InstallLocationResolver, suggestInstallTargets } from './install-location'
@@ -428,4 +428,74 @@ describe('suggestInstallTargets', () => {
     expect(recommended.every((target) => target.writable)).toBe(true)
     expect(recommended.some((target) => target.path === localBin)).toBe(false)
   }, 15_000)
+})
+
+describe('InstallLocationResolver.isFileOwnedByPackage', () => {
+  it('probes the exact file path via dpkg -S, never its parent directory', async () => {
+    const file = '/usr/share/doc/autopacx/payload.bin'
+    const parent = dirname(file)
+    const calls: string[][] = []
+    const runner = async (executable: string, args: readonly string[]) => {
+      calls.push([executable, ...args])
+      return { exitCode: 0, stdout: `pkg: ${file}`, stderr: '' }
+    }
+
+    await expect(InstallLocationResolver.isFileOwnedByPackage(file, runner)).resolves.toBe(true)
+
+    expect(calls).toEqual([['dpkg', '-S', file]])
+    // A directory probe would pass the parent; the file-level probe must not.
+    expect(calls[0]).toContain(file)
+    expect(calls[0]).not.toContain(parent)
+  })
+
+  it('falls back to rpm -qf with the same file path when dpkg is unavailable', async () => {
+    const file = '/usr/bin/autopacx-owner-probe'
+    const calls: string[][] = []
+    const runner = async (executable: string, args: readonly string[]) => {
+      calls.push([executable, ...args])
+      if (executable === 'dpkg') throw new Error('spawn dpkg ENOENT')
+      return { exitCode: 0, stdout: 'pkg-1.0', stderr: '' }
+    }
+
+    await expect(InstallLocationResolver.isFileOwnedByPackage(file, runner)).resolves.toBe(true)
+    expect(calls).toEqual([
+      ['dpkg', '-S', file],
+      ['rpm', '-qf', file]
+    ])
+  })
+
+  it('returns false on a non-zero dpkg exit without throwing or falling through to rpm', async () => {
+    const file = '/usr/bin/autopacx-unowned-probe'
+    const calls: string[][] = []
+    const runner = async (executable: string, args: readonly string[]) => {
+      calls.push([executable, ...args])
+      return { exitCode: 1, stdout: '', stderr: `dpkg-query: no path found matching pattern ${file}` }
+    }
+
+    await expect(InstallLocationResolver.isFileOwnedByPackage(file, runner)).resolves.toBe(false)
+    expect(calls).toEqual([['dpkg', '-S', file]])
+  })
+
+  it('returns false for a malformed result or when both package tools fail', async () => {
+    const file = '/usr/bin/autopacx-malformed-probe'
+    const malformed = (async () => ({
+      exitCode: 'not-a-number',
+      stdout: '',
+      stderr: ''
+    })) as unknown as (executable: string, args: readonly string[]) => Promise<{
+      exitCode: number
+      stdout: string
+      stderr: string
+    }>
+    const throwing = async (): Promise<{
+      exitCode: number
+      stdout: string
+      stderr: string
+    }> => {
+      throw new Error('unavailable')
+    }
+
+    await expect(InstallLocationResolver.isFileOwnedByPackage(file, malformed)).resolves.toBe(false)
+    await expect(InstallLocationResolver.isFileOwnedByPackage(file, throwing)).resolves.toBe(false)
+  })
 })

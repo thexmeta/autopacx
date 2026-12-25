@@ -1,20 +1,33 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 PlebOne
 
-import { describe, expect, it } from 'vitest'
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import {
   APP_FOLDER_MARKER,
   AUTOPACX_HELPER_PATH,
+  MIN_HELPER_VERSION,
+  SYSTEM_INSTALL_ROOTS,
   defaultDownloadRoots,
   defaultInstallRoots,
   isAppFolderDestination,
   isArchiveRelativePath,
   isUnderRoot,
+  probeRootFollowCapability,
   quoteDesktopExecPath,
   rebuildDesktopEntry,
   validateHelperInvocation
 } from './privileged-helper'
-import type { HelperPathPolicy, SymlinkState } from './privileged-helper'
+import type {
+  HelperPathPolicy,
+  RootFollowCapability,
+  RootFollowProbeRunner,
+  SymlinkState
+} from './privileged-helper'
+import { readProbeLedger } from '../../test/probe-stub'
 
 /**
  * The pure specification of the root-owned helper's validation, mirrored
@@ -257,10 +270,13 @@ describe('validateHelperInvocation — appfolder-install / appfolder-remove', ()
   const DESKTOP_SRC = `${STAGING}/app.desktop`
   const DEST_DIR = '/opt/my-app'
   const DESKTOP_DEST = '/usr/share/applications/my-app.desktop'
-  const BIN_REL = 'my-app/my-app'
+  const STRIP = 'opt/my-app'
+  const BIN_REL = 'usr/bin/my-app'
   const SYMLINK = '/usr/bin/my-app'
 
-  const validInstallArgs = [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, BIN_REL, SYMLINK]
+  // REQ-071 / T1 contract: the strip positional sits immediately after
+  // desktop-dest; an empty string means no strip (whole-tree copy).
+  const validInstallArgs = [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, STRIP, BIN_REL, SYMLINK]
 
   it('accepts a valid install with one pair', () => {
     expect(validateHelperInvocation('appfolder-install', validInstallArgs, policy)).toBeNull()
@@ -270,7 +286,7 @@ describe('validateHelperInvocation — appfolder-install / appfolder-remove', ()
     expect(
       validateHelperInvocation(
         'appfolder-install',
-        [...validInstallArgs, 'my-app/helper', '/usr/bin/my-app-helper'],
+        [...validInstallArgs, 'usr/bin/helper', '/usr/bin/my-app-helper'],
         policy
       )
     ).toBeNull()
@@ -280,13 +296,54 @@ describe('validateHelperInvocation — appfolder-install / appfolder-remove', ()
     expect(validateHelperInvocation('appfolder-install', [], policy)).toContain(
       'appfolder-install expects'
     )
+    // Zero pairs: the five fixed positionals without a pair.
     expect(
       validateHelperInvocation('appfolder-install', validInstallArgs.slice(0, 5), policy)
+    ).toContain('appfolder-install expects')
+    // A single leftover argument after the strip positional is not a whole pair.
+    expect(
+      validateHelperInvocation('appfolder-install', validInstallArgs.slice(0, 6), policy)
     ).toContain('appfolder-install expects')
     // An odd number of pair arguments is not a whole pair.
     expect(
       validateHelperInvocation('appfolder-install', [...validInstallArgs, 'extra'], policy)
     ).toContain('appfolder-install expects')
+  })
+
+  it('accepts an empty strip positional and an opt/<folder> strip value', () => {
+    for (const strip of ['', 'opt/my-app', 'opt/cliptoo_2.1+b']) {
+      expect(
+        validateHelperInvocation(
+          'appfolder-install',
+          [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, strip, BIN_REL, SYMLINK],
+          policy
+        ),
+        JSON.stringify(strip)
+      ).toBeNull()
+    }
+  })
+
+  it('rejects a strip positional with a .. segment, an absolute path or a backslash', () => {
+    for (const strip of [
+      '..',
+      '../outside',
+      'opt/../etc',
+      'opt/my-app/..',
+      '/opt/my-app',
+      '/etc/passwd',
+      'opt\\my-app',
+      'opt/my-app\n',
+      'opt/my-app\t'
+    ]) {
+      expect(
+        validateHelperInvocation(
+          'appfolder-install',
+          [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, strip, BIN_REL, SYMLINK],
+          policy
+        ),
+        JSON.stringify(strip)
+      ).toContain('strip prefix')
+    }
   })
 
   it('rejects an archive outside the download directories', () => {
@@ -364,7 +421,7 @@ describe('validateHelperInvocation — appfolder-install / appfolder-remove', ()
     expect(
       validateHelperInvocation(
         'appfolder-install',
-        [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, '../etc/passwd', SYMLINK],
+        [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, STRIP, '../etc/passwd', SYMLINK],
         policy
       )
     ).toContain('binary path must be relative')
@@ -374,7 +431,7 @@ describe('validateHelperInvocation — appfolder-install / appfolder-remove', ()
     expect(
       validateHelperInvocation(
         'appfolder-install',
-        [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, 'my-app\\bin', SYMLINK],
+        [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, STRIP, 'my-app\\bin', SYMLINK],
         policy
       )
     ).toContain('binary path must be relative')
@@ -384,7 +441,7 @@ describe('validateHelperInvocation — appfolder-install / appfolder-remove', ()
     expect(
       validateHelperInvocation(
         'appfolder-install',
-        [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, '/opt/my-app/my-app', SYMLINK],
+        [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, STRIP, '/opt/my-app/my-app', SYMLINK],
         policy
       )
     ).toContain('binary path must be relative')
@@ -394,7 +451,7 @@ describe('validateHelperInvocation — appfolder-install / appfolder-remove', ()
     expect(
       validateHelperInvocation(
         'appfolder-install',
-        [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, BIN_REL, 'usr/bin/my-app'],
+        [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, STRIP, BIN_REL, 'usr/bin/my-app'],
         policy
       )
     ).toContain('symlink path must be an absolute path')
@@ -404,7 +461,7 @@ describe('validateHelperInvocation — appfolder-install / appfolder-remove', ()
     expect(
       validateHelperInvocation(
         'appfolder-install',
-        [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, BIN_REL, '/etc/my-app'],
+        [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, STRIP, BIN_REL, '/etc/my-app'],
         policy
       )
     ).toContain('symlink is outside')
@@ -415,7 +472,7 @@ describe('validateHelperInvocation — appfolder-install / appfolder-remove', ()
       expect(
         validateHelperInvocation(
           'appfolder-install',
-          [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, BIN_REL, symlink],
+          [ARCHIVE, DEST_DIR, DESKTOP_SRC, DESKTOP_DEST, STRIP, BIN_REL, symlink],
           policy
         ),
         symlink
@@ -485,6 +542,478 @@ describe('validateHelperInvocation — appfolder-install / appfolder-remove', ()
 
   it('pins the marker file the shell helper requires before deleting', () => {
     expect(APP_FOLDER_MARKER).toBe('.autopacx-appfolder')
+  })
+})
+
+describe('validateHelperInvocation — appfolder-root-install', () => {
+  const ARCHIVE = `${DOWNLOADS}/bundle.tar.gz`
+  const DESKTOP_SRC = `${STAGING}/app.desktop`
+  const DESKTOP_DEST = '/usr/share/applications/my-app.desktop'
+  const STRIP = 'opt/my-app'
+  const MEMBER = 'file:opt/my-app/usr/bin/my-app'
+
+  const args = (overrides: {
+    archive?: string
+    desktopSrc?: string
+    desktopDest?: string
+    strip?: string
+    files?: readonly string[]
+  } = {}): string[] => [
+    overrides.archive ?? ARCHIVE,
+    overrides.desktopSrc ?? DESKTOP_SRC,
+    overrides.desktopDest ?? DESKTOP_DEST,
+    overrides.strip ?? STRIP,
+    ...(overrides.files ?? [MEMBER])
+  ]
+
+  it('accepts a valid stripped invocation with one or more files', () => {
+    expect(validateHelperInvocation('appfolder-root-install', args(), policy)).toBeNull()
+    expect(
+      validateHelperInvocation(
+        'appfolder-root-install',
+        args({
+          files: [MEMBER, 'file:opt/my-app/usr/share/my-app/data.txt']
+        }),
+        policy
+      )
+    ).toBeNull()
+  })
+
+  it('accepts an empty strip with bare member paths', () => {
+    expect(
+      validateHelperInvocation(
+        'appfolder-root-install',
+        args({ strip: '', files: ['file:usr/bin/my-app', 'file:opt/my-app/bin/tool'] }),
+        policy
+      )
+    ).toBeNull()
+  })
+
+  it('rejects a missing file argument or the wrong argv shape', () => {
+    expect(validateHelperInvocation('appfolder-root-install', [], policy)).toContain(
+      'appfolder-root-install expects'
+    )
+    expect(
+      validateHelperInvocation(
+        'appfolder-root-install',
+        [ARCHIVE, DESKTOP_SRC, DESKTOP_DEST, STRIP],
+        policy
+      )
+    ).toContain('appfolder-root-install expects')
+    expect(
+      validateHelperInvocation('appfolder-root-install', args({ files: ['/usr/bin/my-app'] }), policy)
+    ).toContain('file argument must start with file:')
+  })
+
+  it('rejects an archive outside the downloads directory and a desktop source outside it', () => {
+    expect(
+      validateHelperInvocation('appfolder-root-install', args({ archive: '/tmp/bundle.tar.gz' }), policy)
+    ).toContain('archive is outside the downloads directory')
+    expect(
+      validateHelperInvocation('appfolder-root-install', args({ archive: 'bundle.tar.gz' }), policy)
+    ).toContain('archive path must be an absolute path')
+    expect(
+      validateHelperInvocation('appfolder-root-install', args({ desktopSrc: '/etc/app.desktop' }), policy)
+    ).toContain('desktop source is outside the downloads directory')
+  })
+
+  it('rejects desktop destinations outside SYSTEM_INSTALL_ROOTS, protected paths, / and top-level dirs', () => {
+    for (const destination of ['/tmp/app.desktop', '/etc/app.desktop', '/home/u/.local/bin/app.desktop']) {
+      expect(
+        validateHelperInvocation(
+          'appfolder-root-install',
+          args({ desktopDest: destination }),
+          policy
+        ),
+        destination
+      ).toContain('desktop destination is outside the allowed install directories')
+    }
+    for (const destination of [
+      '/usr/lib/autopacx/app.desktop',
+      '/usr/share/polkit-1/actions/app.policy',
+      '/etc/polkit-1/rules.d/app.rules',
+      '/usr/bin/apt'
+    ]) {
+      expect(
+        validateHelperInvocation(
+          'appfolder-root-install',
+          args({ desktopDest: destination }),
+          policy
+        ),
+        destination
+      ).toContain('desktop destination is under a protected path')
+    }
+    expect(
+      validateHelperInvocation('appfolder-root-install', args({ desktopDest: '/' }), policy)
+    ).toContain('desktop destination must not be /')
+    for (const destination of ['/usr', '/opt', '/bin']) {
+      expect(
+        validateHelperInvocation(
+          'appfolder-root-install',
+          args({ desktopDest: destination }),
+          policy
+        ),
+        destination
+      ).toContain('desktop destination must not be a top-level directory')
+    }
+    expect(
+      validateHelperInvocation('appfolder-root-install', args({ desktopDest: 'app.desktop' }), policy)
+    ).toContain('desktop destination must be an absolute path')
+  })
+
+  it('rejects a strip prefix that is not empty or a plain relative path', () => {
+    for (const strip of [
+      '..',
+      '../outside',
+      'opt/../etc',
+      '/opt/my-app',
+      '/etc/passwd',
+      'opt\\my-app',
+      'opt/my-app/',
+      './opt/my-app',
+      'opt//my-app',
+      'opt/my-app\n'
+    ]) {
+      expect(
+        validateHelperInvocation(
+          'appfolder-root-install',
+          args({ strip, files: ['file:opt/my-app/usr/bin/my-app'] }),
+          policy
+        ),
+        JSON.stringify(strip)
+      ).toContain('strip prefix must be empty or a relative path')
+    }
+  })
+
+  it('rejects member paths that are absolute, escaping, carry a backslash or a dot segment', () => {
+    for (const member of [
+      'file:',
+      'file:/etc/passwd',
+      'file:../outside',
+      'file:opt/my-app/../etc/passwd',
+      'file:opt/my-app\\usr\\bin\\my-app',
+      'file:opt/my-app\na',
+      'file:opt/my-app//usr/bin/my-app',
+      'file:opt/my-app/./usr/bin/my-app'
+    ]) {
+      expect(
+        validateHelperInvocation(
+          'appfolder-root-install',
+          args({ files: [member] }),
+          policy
+        ),
+        JSON.stringify(member)
+      ).toContain('file path must be relative without .. or backslashes')
+    }
+  })
+
+  it('rejects a member that is not under the strip prefix', () => {
+    expect(
+      validateHelperInvocation(
+        'appfolder-root-install',
+        args({ files: ['file:opt/other/usr/bin/my-app'] }),
+        policy
+      )
+    ).toContain('member is not under the strip prefix')
+  })
+
+  it('rejects targets outside SYSTEM_INSTALL_ROOTS and targets that are a top-level dir', () => {
+    for (const member of [
+      'file:opt/my-app/etc/passwd',
+      'file:opt/my-app/home/u/.local/bin/my-app',
+      'file:opt/my-app/var/lib/app'
+    ]) {
+      expect(
+        validateHelperInvocation(
+          'appfolder-root-install',
+          args({ files: [member] }),
+          policy
+        ),
+        member
+      ).toContain('target is outside the allowed install directories')
+    }
+    for (const member of ['file:usr', 'file:opt', 'file:bin']) {
+      expect(
+        validateHelperInvocation(
+          'appfolder-root-install',
+          args({ strip: '', files: [member] }),
+          policy
+        ),
+        member
+      ).toContain('target must not be a top-level directory')
+    }
+  })
+
+  it('rejects every protected root and package-manager binary as a target', () => {
+    for (const member of [
+      'file:opt/my-app/usr/lib/autopacx/autopacx-helper',
+      'file:opt/my-app/usr/lib/autopacx/nested/file',
+      'file:opt/my-app/usr/share/polkit-1/actions/org.autopacx.policy',
+      'file:opt/my-app/usr/bin/apt',
+      'file:opt/my-app/usr/bin/apt-get',
+      'file:opt/my-app/usr/bin/dpkg',
+      'file:opt/my-app/usr/bin/rpm'
+    ]) {
+      expect(
+        validateHelperInvocation(
+          'appfolder-root-install',
+          args({ files: [member] }),
+          policy
+        ),
+        member
+      ).toContain('target is under a protected path')
+    }
+    // Every allowlisted system root stays writable by root placement.
+    expect(SYSTEM_INSTALL_ROOTS).toContain('/usr/bin')
+    expect(SYSTEM_INSTALL_ROOTS).toContain('/opt')
+  })
+})
+
+describe('validateHelperInvocation — appfolder-root-remove', () => {
+  const validArgs = [
+    'file:/usr/bin/my-app',
+    'file:/usr/share/my-app/data.txt',
+    'link:/usr/bin/my-app-link',
+    'dir:/usr/share/my-app/icons',
+    'dir:/usr/share/my-app'
+  ]
+
+  it('accepts kind-prefixed absolute paths grouped file:, link:, dir: with dir last', () => {
+    expect(validateHelperInvocation('appfolder-root-remove', validArgs, policy)).toBeNull()
+  })
+
+  it('accepts any prefix-ordered subset of the kind groups', () => {
+    const subsets: readonly (readonly string[])[] = [
+      ['file:/usr/bin/my-app'],
+      ['link:/usr/bin/my-app-link'],
+      ['dir:/usr/share/my-app'],
+      ['file:/usr/bin/my-app', 'dir:/usr/share/my-app'],
+      ['link:/usr/bin/my-app-link', 'dir:/usr/share/my-app']
+    ]
+    for (const subset of subsets) {
+      expect(
+        validateHelperInvocation('appfolder-root-remove', subset, policy),
+        JSON.stringify(subset)
+      ).toBeNull()
+    }
+  })
+
+  it('rejects an empty argv, an unprefixed path and an unknown kind prefix', () => {
+    expect(validateHelperInvocation('appfolder-root-remove', [], policy)).toContain(
+      'at least one'
+    )
+    for (const arg of [
+      '/usr/bin/my-app',
+      'usr/bin/my-app',
+      'other:/usr/bin/my-app',
+      ':/usr/bin/my-app',
+      'file'
+    ]) {
+      expect(validateHelperInvocation('appfolder-root-remove', [arg], policy), arg).toContain(
+        'must start with file:, link: or dir:'
+      )
+    }
+  })
+
+  it('rejects arguments that break the file:, link:, dir: group order', () => {
+    const outOfOrder: readonly (readonly string[])[] = [
+      ['dir:/usr/share/my-app', 'file:/usr/bin/my-app'],
+      ['link:/usr/bin/my-app-link', 'file:/usr/bin/my-app'],
+      ['dir:/usr/share/my-app', 'link:/usr/bin/my-app-link'],
+      ['file:/usr/bin/a', 'dir:/usr/share/a', 'link:/usr/bin/b']
+    ]
+    for (const args of outOfOrder) {
+      expect(
+        validateHelperInvocation('appfolder-root-remove', args, policy),
+        JSON.stringify(args)
+      ).toContain('grouped file:, link:, dir: in that order')
+    }
+  })
+
+  it('rejects relative, non-normalised, root and top-level directory paths', () => {
+    expect(validateHelperInvocation('appfolder-root-remove', ['file:usr/bin/my-app'], policy)).toContain(
+      'absolute paths'
+    )
+    for (const arg of [
+      'file:/usr/bin/../usr/bin/my-app',
+      'file:/usr/bin/./my-app',
+      'dir:/usr/share//my-app',
+      'dir:/usr/share/my-app/'
+    ]) {
+      expect(validateHelperInvocation('appfolder-root-remove', [arg], policy), arg).toContain(
+        'empty, . or .. segments'
+      )
+    }
+    for (const arg of ['file:/', 'link:/', 'dir:/']) {
+      expect(validateHelperInvocation('appfolder-root-remove', [arg], policy), arg).toContain(
+        'must not be /'
+      )
+    }
+    for (const arg of ['file:/usr', 'dir:/opt', 'dir:/bin']) {
+      expect(validateHelperInvocation('appfolder-root-remove', [arg], policy), arg).toContain(
+        'must not be a top-level directory'
+      )
+    }
+  })
+
+  it('rejects paths outside SYSTEM_INSTALL_ROOTS and protected paths', () => {
+    for (const arg of [
+      'file:/etc/passwd',
+      'dir:/tmp/my-app',
+      'link:/srv/my-app',
+      'file:/home/u/.local/bin/my-app'
+    ]) {
+      expect(validateHelperInvocation('appfolder-root-remove', [arg], policy), arg).toContain(
+        'outside the allowed install directories'
+      )
+    }
+    for (const arg of [
+      'file:/usr/lib/autopacx/autopacx-helper',
+      'file:/usr/share/polkit-1/actions/org.autopacx.policy',
+      'file:/usr/bin/dpkg'
+    ]) {
+      expect(validateHelperInvocation('appfolder-root-remove', [arg], policy), arg).toContain(
+        'protected'
+      )
+    }
+  })
+})
+
+describe('probeRootFollowCapability', () => {
+  /** The real `spawnSync`, bypassing the suite-wide process stub. */
+  const REAL_CHILD_PROCESS = createRequire(import.meta.url)(
+    'node:child_process'
+  ) as typeof import('node:child_process')
+
+  const realRunner: RootFollowProbeRunner = (helperPath, probeArgs) => {
+    const result = REAL_CHILD_PROCESS.spawnSync(helperPath, [...probeArgs], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    return {
+      status: result.pid === 0 ? null : result.status,
+      stderr: typeof result.stderr === 'string' ? result.stderr : ''
+    }
+  }
+
+  /**
+   * The current `resources/autopacx-helper` tail for an unknown verb, as a
+   * minimal helper that predates `appfolder-root-install`.
+   */
+  const OLD_HELPER_FIXTURE = [
+    '#!/bin/sh',
+    'set -eu',
+    'fail() {',
+    '    echo "autopacx-helper: $1" >&2',
+    '    exit 2',
+    '}',
+    '[ "$#" -ge 1 ] || fail "usage: autopacx-helper <verb> [args...]"',
+    'verb="$1"',
+    'shift',
+    'case "$verb" in',
+    '    appfolder-install)',
+    '        :',
+    '        ;;',
+    '    *)',
+    '        fail "unknown verb: $verb"',
+    '        ;;',
+    'esac',
+    ''
+  ].join('\n')
+
+  const NEW_HELPER_FIXTURE = OLD_HELPER_FIXTURE.replace(
+    '    appfolder-install)\n        :',
+    '    appfolder-root-install)\n        fail "appfolder-root-install expects <archive> ..."'
+  )
+
+  async function writeFixture(source: string): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), 'autopacx-probe-fixture-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const helperPath = join(dir, 'autopacx-helper')
+    await writeFile(helperPath, source)
+    await chmod(helperPath, 0o755)
+    return helperPath
+  }
+
+  it('refuses an old helper whose unknown-verb tail answers the probe, naming MIN_HELPER_VERSION', async () => {
+    const helperPath = await writeFixture(OLD_HELPER_FIXTURE)
+    // The fixture itself really prints the unknown-verb text on the probe call.
+    const raw = realRunner(helperPath, ['appfolder-root-install'])
+    expect(raw.status).toBe(2)
+    expect(raw.stderr).toContain('unknown verb')
+
+    const capability: RootFollowCapability = probeRootFollowCapability({
+      helperPath,
+      runProbe: realRunner
+    })
+    expect(capability.supported).toBe(false)
+    if (capability.supported) throw new Error('expected the old helper to be refused')
+    expect(capability.code).toBe('HELPER_UNSUPPORTED')
+    expect(capability.minHelperVersion).toBe(MIN_HELPER_VERSION)
+    expect(capability.message).toContain(MIN_HELPER_VERSION)
+    // A typed refusal only: no legacy /opt placement signal for a caller to follow.
+    expect(Object.keys(capability).sort()).toEqual([
+      'code',
+      'message',
+      'minHelperVersion',
+      'supported'
+    ])
+    expect(capability.message).not.toContain('/opt')
+  })
+
+  it('accepts a helper that answers the root verb with a usage error (positive control)', async () => {
+    const helperPath = await writeFixture(NEW_HELPER_FIXTURE)
+    const raw = realRunner(helperPath, ['appfolder-root-install'])
+    expect(raw.status).toBe(2)
+    expect(raw.stderr).toContain('appfolder-root-install expects')
+    expect(raw.stderr).not.toContain('unknown verb')
+
+    expect(probeRootFollowCapability({ helperPath, runProbe: realRunner })).toEqual({
+      supported: true
+    })
+  })
+
+  it('treats a helper that cannot be spawned as unsupported, never as supported', () => {
+    const capability = probeRootFollowCapability({
+      helperPath: '/nonexistent/autopacx-helper',
+      runProbe: () => ({ status: null, stderr: '' })
+    })
+    expect(capability.supported).toBe(false)
+    if (capability.supported) throw new Error('expected a failed spawn to be refused')
+    expect(capability.message).toContain(MIN_HELPER_VERSION)
+  })
+
+  it('memoises the probe: at most one spawn for repeated calls on one helper', async () => {
+    const helperPath = await writeFixture(OLD_HELPER_FIXTURE)
+    let calls = 0
+    const counting: RootFollowProbeRunner = (path, probeArgs) => {
+      calls += 1
+      return realRunner(path, probeArgs)
+    }
+
+    const first = probeRootFollowCapability({ helperPath, runProbe: counting })
+    const second = probeRootFollowCapability({ helperPath, runProbe: counting })
+
+    expect(calls).toBe(1)
+    expect(second).toEqual(first)
+  })
+
+  it('spawns the helper directly and unprivileged, never pkexec, once before any install', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'autopacx-probe-ledger-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const helperPath = join(dir, 'autopacx-helper')
+
+    const before = readProbeLedger().length
+    const first = probeRootFollowCapability({ helperPath })
+    const second = probeRootFollowCapability({ helperPath })
+    const attempts = readProbeLedger().slice(before)
+
+    expect(first.supported).toBe(true)
+    expect(second).toEqual(first)
+    expect(attempts.filter((entry) => entry.executable === helperPath)).toEqual([
+      { executable: helperPath, args: ['appfolder-root-install'], mode: 'stub' }
+    ])
+    expect(attempts.some((entry) => entry.executable === 'pkexec')).toBe(false)
   })
 })
 

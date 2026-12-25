@@ -21,22 +21,25 @@ import { Readable } from 'node:stream'
 import { EnvHttpProxyAgent } from 'undici'
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { InstallType } from '@core/models/install-type'
-import { TrackedApp } from '@core/models/tracked-app'
+import { TrackedApp, type InstalledManifestEntry } from '@core/models/tracked-app'
 import { TrackedDebPackage } from '@core/models/tracked-deb-package'
 import {
   createNodeDownloadClient,
+  detectAppFolderStripPrefix,
   DownloadError,
   InstallerService,
   InstallFailure,
   isRetryableFetchError
 } from './installer-service'
 import { APP_FOLDER_MARKER, AUTOPACX_HELPER_PATH } from './privileged-helper'
+import { InstallLocationResolver } from './install-location'
 import { AptQueueTimeoutError, FifoAptQueue } from './apt-queue'
 import type {
   DetachedProcess,
   DetachedSpawner,
   DownloadHttpClient,
   DownloadStreamedResponse,
+  InstallResult,
   LaunchEnvironment
 } from './installer-service'
 import type { FixtureArchiveEntry, FixtureArchiveSpec } from '../../test/fixture-files'
@@ -243,6 +246,91 @@ describe('InstallerService.identifyAssetType', () => {
   })
 })
 
+describe('detectAppFolderStripPrefix', () => {
+  it("returns '' for usr/bin/<elf> and 'opt/<seg>' for opt/<seg>/usr/bin/<elf>", () => {
+    expect(detectAppFolderStripPrefix(['usr/bin/tool'])).toBe('')
+    expect(detectAppFolderStripPrefix(['bin/readme', 'usr/bin/tool'])).toBe('')
+    expect(detectAppFolderStripPrefix(['opt/hyperbox/usr/bin/hyperbox'])).toBe('opt/hyperbox')
+    expect(detectAppFolderStripPrefix(['opt/other/usr/bin/tool'])).toBe('opt/other')
+  })
+
+  it('returns null when no binary sits at a trigger position', () => {
+    const cases: readonly (readonly string[])[] = [
+      ['bin/tool'],
+      ['opt/./usr/bin/tool'],
+      ['opt/../usr/bin/tool'],
+      ['opt//usr/bin/tool'],
+      ['Opt/tool/usr/bin/tool'],
+      ['OPT/tool/usr/bin/tool'],
+      ['opt/tool/USR/bin/tool'],
+      ['opt/tool/usr/BIN/tool'],
+      ['usr/bin/nested/tool'],
+      ['opt/tool/usr/bin/nested/tool'],
+      ['usr/bin/'],
+      ['opt/tool/usr/bin/'],
+      []
+    ]
+    for (const binaries of cases) {
+      expect(detectAppFolderStripPrefix(binaries), binaries.join(',')).toBeNull()
+    }
+  })
+
+  it('throws InstallFailure naming every match when matches require differing strips', () => {
+    const cases: readonly (readonly string[])[] = [
+      ['usr/bin/a', 'opt/x/usr/bin/b'],
+      ['opt/a/usr/bin/x', 'opt/b/usr/bin/y']
+    ]
+    for (const binaries of cases) {
+      let thrown: unknown
+      try {
+        detectAppFolderStripPrefix(binaries)
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown, binaries.join(',')).toBeInstanceOf(InstallFailure)
+      const message = (thrown as Error).message
+      for (const relPath of binaries) {
+        expect(message, binaries.join(',')).toContain(relPath)
+      }
+    }
+  })
+
+  it('accepts multiple matches that require the same strip', () => {
+    expect(detectAppFolderStripPrefix(['opt/a/usr/bin/x', 'opt/a/usr/bin/y'])).toBe('opt/a')
+    expect(detectAppFolderStripPrefix(['usr/bin/x', 'usr/bin/y'])).toBe('')
+  })
+
+  it('yields an identical verdict for every permutation of the binaries array', () => {
+    const shuffles = <T>(items: readonly T[]): readonly (readonly T[])[] => [
+      items,
+      [...items].reverse(),
+      [...items.slice(1), ...items.slice(0, 1)],
+      [...items.slice(2), ...items.slice(0, 2)]
+    ]
+    const verdicts = (binaries: readonly string[]): readonly string[] =>
+      shuffles(binaries).map((order) => {
+        try {
+          const value = detectAppFolderStripPrefix(order)
+          return `value:${String(value)}`
+        } catch (error) {
+          return `error:${error instanceof Error ? error.message : String(error)}`
+        }
+      })
+    const bare = ['bin/readme', 'usr/bin/tool', 'etc/app.conf']
+    const wrapped = ['bin/readme', 'opt/a/usr/bin/x', 'opt/a/usr/bin/y']
+    const none = ['bin/readme', 'etc/app.conf', 'docs/readme']
+    const conflict = ['usr/bin/a', 'opt/x/usr/bin/b', 'bin/readme']
+    for (const binaries of [bare, wrapped, none, conflict]) {
+      expect(new Set(verdicts(binaries)).size, binaries.join(',')).toBe(1)
+    }
+    expect(verdicts(bare)[0]).toBe('value:')
+    expect(verdicts(wrapped)[0]).toBe('value:opt/a')
+    expect(verdicts(none)[0]).toBe('value:null')
+    expect(verdicts(conflict)[0]).toContain('usr/bin/a')
+    expect(verdicts(conflict)[0]).toContain('opt/x/usr/bin/b')
+  })
+})
+
 describe('InstallerService.inspectArchive', () => {
   const service = new InstallerService()
   let tmp: string
@@ -353,7 +441,8 @@ describe('InstallerService.installPackage appFolder', () => {
     stagedDesktop = null
     service = new InstallerService({
       appSupportDirectory: async () => appData,
-      helperInstalled: async () => true
+      helperInstalled: async () => true,
+      rootFilesystemRoot: join(tmp, 'fsroot')
     })
     // No pkexec in a test: record the argv and capture the staged .desktop while
     // the privileged call would have read it.
@@ -414,7 +503,8 @@ describe('InstallerService.installPackage appFolder', () => {
     expect(argv?.[4]).toBe('/opt/my-app')
     expect(argv?.[5]?.startsWith(join(appData, 'staging') + '/')).toBe(true)
     expect(argv?.[6]).toBe('/usr/share/applications/my-app.desktop')
-    expect(argv?.slice(7)).toEqual(['bin/my-app', '/usr/bin/my-app'])
+    expect(argv?.[7]).toBe('')
+    expect(argv?.slice(8)).toEqual(['bin/my-app', '/usr/bin/my-app'])
 
     expect(stagedDesktop).toContain('Exec=/opt/my-app/bin/my-app %U')
     // The download is consumed once the privileged install succeeded.
@@ -499,7 +589,8 @@ describe('InstallerService.installPackage appFolder', () => {
     })
 
     expect(result.launchCommand).toBe('/opt/pick/bin/one')
-    expect(recorded.at(-1)?.slice(7)).toEqual([
+    expect(recorded.at(-1)?.[7]).toBe('')
+    expect(recorded.at(-1)?.slice(8)).toEqual([
       'bin/one',
       '/usr/bin/pick',
       'bin/three',
@@ -546,6 +637,903 @@ describe('InstallerService.installPackage appFolder', () => {
 
     expect(result.launchCommand).toBe('/opt/renamed/bin/renamed')
     expect(result.linkPaths).toEqual(['/usr/bin/renamed'])
+  }, 20_000)
+
+  it('strips opt/<x>/ and places the remainder at the filesystem root', async () => {
+    const tool = await makeElf(join(tmp, 'hyperbox'))
+    const archive = await appFolderArchive('hyperbox.tar.gz', [
+      { path: 'opt/hyperbox/usr/bin/hyperbox', content: await readFile(tool), mode: 0o755 },
+      { path: 'opt/hyperbox/usr/share/hyperbox/data.txt', content: 'data', mode: 0o644 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'hyperbox'
+    })
+
+    expect(result).toEqual({
+      launchCommand: '/usr/bin/hyperbox',
+      packageName: null,
+      selectedBinaries: ['usr/bin/hyperbox'],
+      linkPaths: [],
+      installedManifest: [
+        { path: '/usr/bin/hyperbox', kind: 'file' },
+        { path: '/usr/share/applications/hyperbox.desktop', kind: 'file' },
+        { path: '/usr/share/hyperbox/data.txt', kind: 'file' }
+      ],
+      createdDirs: ['/usr/share/applications', '/usr/share/hyperbox']
+    })
+    expect(result.launchCommand).not.toContain('/opt/hyperbox/opt/')
+
+    const argv = recorded.at(-1)
+    expect(argv?.slice(0, 3)).toEqual(['pkexec', HELPER, 'appfolder-root-install'])
+    expect(argv?.[3]).toBe(archive)
+    expect(argv?.[5]).toBe('/usr/share/applications/hyperbox.desktop')
+    expect(argv?.[6]).toBe('opt/hyperbox')
+    expect(argv?.slice(7)).toEqual([
+      'file:opt/hyperbox/usr/bin/hyperbox',
+      'file:opt/hyperbox/usr/share/hyperbox/data.txt'
+    ])
+  }, 20_000)
+
+  it('treats a bare usr/bin archive as an identity trigger with an empty strip positional', async () => {
+    const tool = await makeElf(join(tmp, 'tool'))
+    const archive = await appFolderArchive('bare-usr.tar.gz', [
+      { path: 'usr/bin/tool', content: await readFile(tool), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'tool'
+    })
+
+    expect(result).toEqual({
+      launchCommand: '/usr/bin/tool',
+      packageName: null,
+      selectedBinaries: ['usr/bin/tool'],
+      linkPaths: [],
+      installedManifest: [
+        { path: '/usr/bin/tool', kind: 'file' },
+        { path: '/usr/share/applications/tool.desktop', kind: 'file' }
+      ],
+      createdDirs: ['/usr/share/applications']
+    })
+    const argv = recorded.at(-1)
+    expect(argv?.slice(0, 3)).toEqual(['pkexec', HELPER, 'appfolder-root-install'])
+    expect(argv?.[6]).toBe('')
+    expect(argv?.slice(7)).toEqual(['file:usr/bin/tool'])
+  }, 20_000)
+
+  it('strips a mismatched opt folder because detection is position-only', async () => {
+    const tool = await makeElf(join(tmp, 'tool'))
+    const archive = await appFolderArchive('mismatch.tar.gz', [
+      { path: 'opt/other/usr/bin/tool', content: await readFile(tool), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'my-app'
+    })
+
+    expect(result.launchCommand).toBe('/usr/bin/tool')
+    expect(result.selectedBinaries).toEqual(['usr/bin/tool'])
+    const argv = recorded.at(-1)
+    expect(argv?.[6]).toBe('opt/other')
+    expect(argv?.slice(7)).toEqual(['file:opt/other/usr/bin/tool'])
+  }, 20_000)
+
+  it('normalizes a ./-prefixed archive member to the same opt-layout strip', async () => {
+    const tool = await makeElf(join(tmp, 'dotapp'))
+    const archive = await appFolderArchive('dot.tar.gz', [
+      { path: './opt/dotapp/usr/bin/dotapp', content: await readFile(tool), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'dotapp'
+    })
+
+    expect(result.launchCommand).toBe('/usr/bin/dotapp')
+    expect(result.selectedBinaries).toEqual(['usr/bin/dotapp'])
+    expect(recorded.at(-1)?.[6]).toBe('opt/dotapp')
+  }, 20_000)
+
+  it('does not treat a denylisted usr/bin basename as a binary or trigger a strip', async () => {
+    const fake = await makeElf(join(tmp, 'readme'))
+    const real = await makeElf(join(tmp, 'real'))
+    const archive = await appFolderArchive('denylisted.tar.gz', [
+      { path: 'opt/deny/usr/bin/readme', content: await readFile(fake), mode: 0o755 },
+      { path: 'bin/real', content: await readFile(real), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'deny'
+    })
+
+    expect(result.launchCommand).toBe('/opt/deny/bin/real')
+    expect(result.selectedBinaries).toEqual(['bin/real'])
+    expect(recorded.at(-1)?.[7]).toBe('')
+    expect(recorded.at(-1)?.slice(8)).toEqual(['bin/real', '/usr/bin/deny'])
+  }, 20_000)
+
+  it('maps a legacy nested record selection onto a stripped two-binary archive and keeps its primary', async () => {
+    const alpha = await makeElf(join(tmp, 'alpha'))
+    const zeta = await makeElf(join(tmp, 'zeta'))
+    const archive = await appFolderArchive('update-nested.tar.gz', [
+      { path: 'opt/upd/usr/bin/alpha', content: await readFile(alpha), mode: 0o755 },
+      { path: 'opt/upd/usr/bin/zeta', content: await readFile(zeta), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'upd',
+      selectedBinaries: ['opt/upd/usr/bin/zeta'],
+      selectionFromRecord: true
+    })
+
+    expect(result.launchCommand).toBe('/usr/bin/zeta')
+    expect(result.selectedBinaries).toEqual(['usr/bin/zeta'])
+    expect(recorded.at(-1)?.[6]).toBe('opt/upd')
+    expect(recorded.at(-1)?.slice(7)).toEqual([
+      'file:opt/upd/usr/bin/alpha',
+      'file:opt/upd/usr/bin/zeta'
+    ])
+  }, 20_000)
+
+  it('maps a stripped record selection onto a stripped two-binary archive and keeps its primary', async () => {
+    const alpha = await makeElf(join(tmp, 'alpha'))
+    const zeta = await makeElf(join(tmp, 'zeta'))
+    const archive = await appFolderArchive('update-strip.tar.gz', [
+      { path: 'opt/upd/usr/bin/alpha', content: await readFile(alpha), mode: 0o755 },
+      { path: 'opt/upd/usr/bin/zeta', content: await readFile(zeta), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'upd',
+      selectedBinaries: ['usr/bin/zeta'],
+      selectionFromRecord: true
+    })
+
+    expect(result.launchCommand).toBe('/usr/bin/zeta')
+    expect(result.selectedBinaries).toEqual(['usr/bin/zeta'])
+  }, 20_000)
+})
+
+describe('InstallerService.installPackage appFolder root placement (REQ-072)', () => {
+  let service: InstallerService
+  let tmp: string
+  let root: string
+  let appData: string
+  let optRoot: string
+  let recorded: string[][]
+  let rootStagedDesktop: string | null
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-appfolder-root-'))
+    root = join(tmp, 'fsroot')
+    optRoot = join(tmp, 'opt')
+    appData = join(tmp, 'appdata')
+    await mkdir(root)
+    await mkdir(optRoot)
+    await mkdir(appData)
+    recorded = []
+    rootStagedDesktop = null
+    service = new InstallerService({
+      appSupportDirectory: async () => appData,
+      helperInstalled: async () => true,
+      appFolderRoot: optRoot,
+      rootFilesystemRoot: root
+    })
+    service.privilegedProcessRunner = async (executable, args) => {
+      recorded.push([executable, ...args])
+      if (args[1] === 'appfolder-root-install') {
+        rootStagedDesktop = await readFile(args[3] ?? '', 'utf8')
+      }
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+  })
+
+  afterEach(async () => {
+    try {
+      await chmodRecursive(tmp, 0o755)
+      await rm(tmp, { recursive: true, force: true })
+    } catch {
+      // Best effort cleanup.
+    }
+  })
+
+  /** The helper verbs recorded by the privileged runner, in call order. */
+  function verbs(): string[] {
+    return recorded.map((call) => call[2] ?? '')
+  }
+
+  /** Resolves the InstallFailure an install threw, or fails the test. */
+  async function failureOf(promise: Promise<unknown>): Promise<InstallFailure> {
+    try {
+      await promise
+    } catch (error) {
+      if (error instanceof InstallFailure) return error
+      throw error
+    }
+    throw new Error('expected InstallFailure, but the install resolved')
+  }
+
+  it('transforms opt/<x> across binaries, record mapping, selectedBinaries and helper argv', async () => {
+    const alpha = await makeElf(join(tmp, 'alpha'))
+    const zeta = await makeElf(join(tmp, 'zeta'))
+    const archive = makeArchive(tmp, 'transform.tar.gz', [
+      { path: 'opt/app/usr/bin/alpha', content: await readFile(alpha), mode: 0o755 },
+      { path: 'opt/app/usr/bin/zeta', content: await readFile(zeta), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'app',
+      selectedBinaries: ['opt/app/usr/bin/zeta'],
+      selectionFromRecord: true
+    })
+
+    expect(result.launchCommand).toBe('/usr/bin/zeta')
+    expect(result.selectedBinaries).toEqual(['usr/bin/zeta'])
+    const argv = recorded.at(-1)
+    expect(argv?.slice(0, 3)).toEqual(['pkexec', HELPER, 'appfolder-root-install'])
+    expect(argv?.[5]).toBe('/usr/share/applications/app.desktop')
+    expect(argv?.[6]).toBe('opt/app')
+    expect(argv?.slice(7)).toEqual([
+      'file:opt/app/usr/bin/alpha',
+      'file:opt/app/usr/bin/zeta'
+    ])
+  }, 20_000)
+
+  it('produces the same launchCommand and selectedBinaries for a triggering ZIP and tar', async () => {
+    const tool = await makeElf(join(tmp, 'parity'))
+    const entries: ArchiveEntry[] = [
+      { path: 'usr/bin/parity', content: await readFile(tool), mode: 0o755 }
+    ]
+    const tarArchive = makeArchive(tmp, 'parity-tar.tar.gz', entries)
+    const zipArchive = makeArchive(tmp, 'parity.zip', entries, 'zip')
+
+    const tarResult = await service.installPackage(tarArchive, InstallType.appFolder, {
+      folderName: 'parity'
+    })
+    const zipResult = await service.installPackage(zipArchive, InstallType.appFolder, {
+      folderName: 'parity'
+    })
+
+    expect(tarResult.launchCommand).toBe('/usr/bin/parity')
+    expect(zipResult.launchCommand).toBe(tarResult.launchCommand)
+    expect(zipResult.selectedBinaries).toEqual(tarResult.selectedBinaries)
+    expect(zipResult.selectedBinaries).toEqual(['usr/bin/parity'])
+  }, 20_000)
+
+  it('derives the same opt/foo strip and root argv for a tar and a zip carrying opt/foo/usr/bin/bar', async () => {
+    const tool = await makeElf(join(tmp, 'bar'))
+    const entries: ArchiveEntry[] = [
+      { path: 'opt/foo/usr/bin/bar', content: await readFile(tool), mode: 0o755 },
+      { path: 'opt/foo/usr/share/foo/data.txt', content: Buffer.from('data'), mode: 0o644 }
+    ]
+    for (const [name, format] of [
+      ['root-foo.tar.gz', 'tar.gz'],
+      ['root-foo.zip', 'zip']
+    ] as const) {
+      recorded.length = 0
+      const archive = makeArchive(tmp, name, entries, format)
+      const result = await service.installPackage(archive, InstallType.appFolder, {
+        folderName: 'foo'
+      })
+
+      expect(result.launchCommand, format).toBe('/usr/bin/bar')
+      expect(result.selectedBinaries, format).toEqual(['usr/bin/bar'])
+      expect(result.linkPaths, format).toEqual([])
+      expect(result.installedManifest, format).toEqual([
+        { path: '/usr/bin/bar', kind: 'file' },
+        { path: '/usr/share/applications/foo.desktop', kind: 'file' },
+        { path: '/usr/share/foo/data.txt', kind: 'file' }
+      ])
+      const argv = recorded.at(-1)
+      expect(argv?.slice(0, 3), format).toEqual(['pkexec', HELPER, 'appfolder-root-install'])
+      expect(argv?.[6], format).toBe('opt/foo')
+      expect(argv?.slice(7), format).toEqual([
+        'file:opt/foo/usr/bin/bar',
+        'file:opt/foo/usr/share/foo/data.txt'
+      ])
+    }
+  }, 20_000)
+
+  it('returns a root-placed InstallResult with no installType override', async () => {
+    const tool = await makeElf(join(tmp, 'plain'))
+    const archive = makeArchive(tmp, 'plain.tar.gz', [
+      { path: 'usr/bin/plain', content: await readFile(tool), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'plain'
+    })
+
+    expect(Object.prototype.hasOwnProperty.call(result, 'installType')).toBe(false)
+    expect(Object.keys(result).some((key) => key.includes('install_type'))).toBe(false)
+    expect(result.launchCommand).toBe('/usr/bin/plain')
+  }, 20_000)
+
+  it('removes a stale legacy /opt tree before placing the root layout', async () => {
+    const tool = await makeElf(join(tmp, 'switched'))
+    const archive = makeArchive(tmp, 'legacy-to-root.tar.gz', [
+      { path: 'usr/bin/switched', content: await readFile(tool), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'switched',
+      previousManifest: [],
+      previousManifestIncomplete: false,
+      previousTargetPath: '/opt/switched',
+      previousLaunchCommand: '/opt/switched/bin/switched',
+      previousLinkPaths: ['/usr/bin/switched']
+    })
+
+    expect(verbs()).toEqual(['appfolder-remove', 'appfolder-root-install'])
+    expect(recorded[0]?.slice(3)).toEqual([
+      '/opt/switched',
+      '/usr/share/applications/switched.desktop',
+      '/usr/bin/switched'
+    ])
+    expect(result.launchCommand).toBe('/usr/bin/switched')
+  }, 20_000)
+
+  it('removes a stale root manifest with kind-prefixed argv before placing the legacy layout', async () => {
+    const tool = await makeElf(join(tmp, 'switched'))
+    const archive = makeArchive(tmp, 'root-to-legacy.tar.gz', [
+      { path: 'bin/switched', content: await readFile(tool), mode: 0o755 }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'switched',
+      previousManifest: [
+        { path: '/usr/bin/switched', kind: 'file' },
+        { path: '/usr/share/applications/switched.desktop', kind: 'file' }
+      ],
+      previousManifestIncomplete: false,
+      previousTargetPath: '/opt/switched',
+      previousLaunchCommand: '/usr/bin/switched',
+      previousCreatedDirs: ['/usr/share/applications/switched']
+    })
+
+    expect(verbs()).toEqual(['appfolder-root-remove', 'appfolder-install'])
+    expect(recorded[0]?.slice(3)).toEqual([
+      'file:/usr/bin/switched',
+      'file:/usr/share/applications/switched.desktop',
+      'dir:/usr/share/applications/switched'
+    ])
+    expect(result.launchCommand).toBe(`${optRoot}/switched/bin/switched`)
+  }, 20_000)
+
+  it('replays the same cleanup then placement after a failed root-install', async () => {
+    const tool = await makeElf(join(tmp, 'crashed'))
+    const archive = makeArchive(tmp, 'crash.tar.gz', [
+      { path: 'usr/bin/crashed', content: await readFile(tool), mode: 0o755 }
+    ])
+    const previous = {
+      folderName: 'crashed',
+      previousManifest: [],
+      previousManifestIncomplete: false,
+      previousTargetPath: '/opt/crashed',
+      previousLaunchCommand: '/opt/crashed/bin/crashed',
+      previousLinkPaths: ['/usr/bin/crashed']
+    }
+    let failPlacement = true
+    service.privilegedProcessRunner = async (executable, args) => {
+      recorded.push([executable, ...args])
+      if (args[1] === 'appfolder-root-install' && failPlacement) {
+        return { exitCode: 1, stdout: '', stderr: 'placement failed' }
+      }
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+
+    const failure = await failureOf(
+      service.installPackage(archive, InstallType.appFolder, previous)
+    )
+
+    expect(failure.message).toMatch(/Command failed/)
+    expect(verbs()).toEqual(['appfolder-remove', 'appfolder-root-install'])
+    expect(await exists(archive)).toBe(true)
+    const firstCleanup = recorded[0]
+    const firstPlacement = recorded[1]
+
+    failPlacement = false
+    recorded.length = 0
+    const result = await service.installPackage(archive, InstallType.appFolder, previous)
+
+    expect(verbs()).toEqual(['appfolder-remove', 'appfolder-root-install'])
+    expect(recorded[0]).toEqual(firstCleanup)
+    expect(recorded[1]?.slice(0, 4)).toEqual(firstPlacement?.slice(0, 4))
+    expect(recorded[1]?.slice(5)).toEqual(firstPlacement?.slice(5))
+    expect(result.launchCommand).toBe('/usr/bin/crashed')
+  }, 20_000)
+
+  it('keeps the byte-identical legacy argv for a non-trigger archive', async () => {
+    const tool = await makeElf(join(tmp, 'legacy'))
+    const archive = makeArchive(tmp, 'legacy.tar.gz', [
+      { path: 'bin/legacy', content: await readFile(tool), mode: 0o755 }
+    ])
+    let stagedSrc = ''
+    service.privilegedProcessRunner = async (executable, args) => {
+      recorded.push([executable, ...args])
+      if (args[1] === 'appfolder-install') stagedSrc = args[4] ?? ''
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'legacy'
+    })
+
+    expect(result).toEqual({
+      launchCommand: `${optRoot}/legacy/bin/legacy`,
+      packageName: null,
+      selectedBinaries: ['bin/legacy'],
+      linkPaths: ['/usr/bin/legacy']
+    })
+    expect(recorded).toEqual([
+      [
+        'pkexec',
+        HELPER,
+        'appfolder-install',
+        archive,
+        `${optRoot}/legacy`,
+        stagedSrc,
+        '/usr/share/applications/legacy.desktop',
+        '',
+        'bin/legacy',
+        '/usr/bin/legacy'
+      ]
+    ])
+  }, 20_000)
+
+  it('stages the root desktop Exec at /<primary> %U for bare and wrapped archives', async () => {
+    const bareTool = await makeElf(join(tmp, 'bare'))
+    const bareArchive = makeArchive(tmp, 'desktop-bare.tar.gz', [
+      { path: 'usr/bin/bare', content: await readFile(bareTool), mode: 0o755 }
+    ])
+
+    await service.installPackage(bareArchive, InstallType.appFolder, { folderName: 'bare' })
+    expect(rootStagedDesktop).toContain('Exec=/usr/bin/bare %U')
+
+    const wrappedTool = await makeElf(join(tmp, 'wrapped'))
+    const shipped = [
+      '[Desktop Entry]',
+      'Type=Application',
+      'Name=Wrapped',
+      'Exec=old %F',
+      ''
+    ].join('\n')
+    const wrappedArchive = makeArchive(tmp, 'desktop-wrapped.tar.gz', [
+      { path: 'opt/pkg/usr/bin/wrapped', content: await readFile(wrappedTool), mode: 0o755 },
+      { path: 'opt/pkg/usr/share/doc/wrapped.desktop', content: shipped, mode: 0o644 }
+    ])
+
+    await service.installPackage(wrappedArchive, InstallType.appFolder, { folderName: 'wrapped' })
+    expect(rootStagedDesktop).toBe(
+      [
+        '[Desktop Entry]',
+        'Type=Application',
+        'Name=Wrapped',
+        'Exec=/usr/bin/wrapped %U',
+        ''
+      ].join('\n')
+    )
+  }, 20_000)
+
+  it('returns linkPaths=[] for root placement while legacy keeps /usr/bin/<folderName>', async () => {
+    const rootTool = await makeElf(join(tmp, 'rootlinks'))
+    const rootArchive = makeArchive(tmp, 'rootlinks.tar.gz', [
+      { path: 'usr/bin/rootlinks', content: await readFile(rootTool), mode: 0o755 }
+    ])
+
+    const rootResult = await service.installPackage(rootArchive, InstallType.appFolder, {
+      folderName: 'rootlinks'
+    })
+    expect(rootResult.linkPaths).toEqual([])
+
+    const legacyTool = await makeElf(join(tmp, 'legacylinks'))
+    const legacyArchive = makeArchive(tmp, 'legacylinks.tar.gz', [
+      { path: 'bin/legacylinks', content: await readFile(legacyTool), mode: 0o755 }
+    ])
+
+    const legacyResult = await service.installPackage(legacyArchive, InstallType.appFolder, {
+      folderName: 'legacylinks'
+    })
+    expect(legacyResult.linkPaths).toEqual(['/usr/bin/legacylinks'])
+  }, 20_000)
+
+  it('refuses sibling members outside the root-placement roots before any privileged call', async () => {
+    const tool = await makeElf(join(tmp, 'siblings'))
+    const archive = makeArchive(tmp, 'siblings.tar.gz', [
+      { path: 'usr/bin/siblings', content: await readFile(tool), mode: 0o755 },
+      { path: 'bin/x', content: 'sibling', mode: 0o644 },
+      { path: 'etc/y', content: 'sibling', mode: 0o644 }
+    ])
+
+    const failure = await failureOf(
+      service.installPackage(archive, InstallType.appFolder, { folderName: 'siblings' })
+    )
+
+    expect(failure.code).toBe('COLLISION_OUTSIDE_ROOTS')
+    expect(failure.collisions).toEqual([
+      { path: '/bin/x', reason: 'COLLISION_OUTSIDE_ROOTS' },
+      { path: '/etc/y', reason: 'COLLISION_OUTSIDE_ROOTS' }
+    ])
+    expect(failure.message).toContain('/bin/x')
+    expect(failure.message).toContain('/etc/y')
+    expect(recorded).toEqual([])
+    expect(await exists(archive)).toBe(true)
+  }, 20_000)
+
+  it('excludes a symlink member from traversal and drops it from the copied members', async () => {
+    const tool = await makeElf(join(tmp, 'symtool'))
+    const archive = makeArchive(tmp, 'symlinked.tar.gz', [
+      { path: 'usr/bin/symtool', content: await readFile(tool), mode: 0o755 },
+      { path: 'usr/bin/alias', content: '', type: '2', linkname: 'symtool' }
+    ])
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'symtool'
+    })
+
+    expect(result.launchCommand).toBe('/usr/bin/symtool')
+    expect(result.selectedBinaries).toEqual(['usr/bin/symtool'])
+    const argv = recorded.at(-1)
+    expect(argv?.slice(7)).toEqual(['file:usr/bin/symtool'])
+    expect(result.installedManifest).toEqual([
+      { path: '/usr/bin/symtool', kind: 'file' },
+      { path: '/usr/share/applications/symtool.desktop', kind: 'file' }
+    ])
+  }, 20_000)
+
+  it('classifies the previous layout with the pinned truth table', async () => {
+    const tool = await makeElf(join(tmp, 'truth'))
+    const binary = await readFile(tool)
+
+    // prevIsRoot: a non-empty manifest means the previous layout was root-placed.
+    {
+      const archive = makeArchive(tmp, 'truth-root.tar.gz', [
+        { path: 'bin/truth', content: binary, mode: 0o755 }
+      ])
+      await service.installPackage(archive, InstallType.appFolder, {
+        folderName: 'truth-root',
+        previousManifest: [
+          { path: '/usr/bin/truth-root', kind: 'file' },
+          { path: '/usr/share/applications/truth-root.desktop', kind: 'file' }
+        ],
+        previousManifestIncomplete: false,
+        previousTargetPath: '/opt/truth-root',
+        previousLaunchCommand: '/usr/bin/truth-root'
+      })
+      expect(verbs()).toEqual(['appfolder-root-remove', 'appfolder-install'])
+    }
+
+    // prevIsLegacy: empty complete manifest + anchor (+ /opt launch or null launch).
+    for (const [name, launchCommand] of [
+      ['truth-legacy', '/opt/truth-legacy/bin/truth'],
+      ['truth-null', null]
+    ] as const) {
+      recorded.length = 0
+      const archive = makeArchive(tmp, `${name}.tar.gz`, [
+        { path: 'bin/truth', content: binary, mode: 0o755 }
+      ])
+      await service.installPackage(archive, InstallType.appFolder, {
+        folderName: name,
+        previousManifest: [],
+        previousManifestIncomplete: false,
+        previousTargetPath: `/opt/${name}`,
+        previousLaunchCommand: launchCommand
+      })
+      expect(verbs(), name).toEqual(['appfolder-install'])
+    }
+
+    // Root-shaped records without a complete manifest refuse before any argv.
+    const refusals = [
+      {
+        label: 'empty manifest with root launchCommand',
+        previousManifest: [] as readonly InstalledManifestEntry[],
+        previousManifestIncomplete: false,
+        previousTargetPath: '/opt/truth-refuse',
+        previousLaunchCommand: '/usr/bin/truth-refuse'
+      },
+      {
+        label: 'null launchCommand with a non-/opt anchor',
+        previousManifest: [] as readonly InstalledManifestEntry[],
+        previousManifestIncomplete: false,
+        previousTargetPath: '/srv/truth-refuse',
+        previousLaunchCommand: null
+      },
+      {
+        label: 'empty incomplete manifest',
+        previousManifest: [] as readonly InstalledManifestEntry[],
+        previousManifestIncomplete: true,
+        previousTargetPath: '/opt/truth-refuse',
+        previousLaunchCommand: '/opt/truth-refuse/bin/truth'
+      },
+      {
+        label: 'non-empty incomplete manifest',
+        previousManifest: [{ path: '/usr/bin/truth-refuse', kind: 'file' }] as readonly InstalledManifestEntry[],
+        previousManifestIncomplete: true,
+        previousTargetPath: '/opt/truth-refuse',
+        previousLaunchCommand: '/usr/bin/truth-refuse'
+      }
+    ]
+    for (const row of refusals) {
+      recorded.length = 0
+      const archive = makeArchive(
+        tmp,
+        `truth-refuse-${row.label.replaceAll(/[^A-Za-z0-9]+/g, '-')}.tar.gz`,
+        [{ path: 'bin/truth', content: binary, mode: 0o755 }]
+      )
+      const failure = await failureOf(
+        service.installPackage(archive, InstallType.appFolder, {
+          folderName: 'truth-refuse',
+          previousManifest: row.previousManifest,
+          previousManifestIncomplete: row.previousManifestIncomplete,
+          previousTargetPath: row.previousTargetPath,
+          previousLaunchCommand: row.previousLaunchCommand
+        })
+      )
+      expect(failure, row.label).toBeInstanceOf(InstallFailure)
+      expect(recorded, row.label).toEqual([])
+      expect(await exists(archive), row.label).toBe(true)
+    }
+  }, 20_000)
+})
+
+describe('InstallerService.installPackage appFolder collision preflight (Q-ROOT-5)', () => {
+  let service: InstallerService
+  let tmp: string
+  let root: string
+  let optRoot: string
+  let recorded: string[][]
+
+  beforeEach(async () => {
+    tmp = await mkdtemp(join(tmpdir(), 'autopacx-appfolder-collision-'))
+    root = join(tmp, 'fsroot')
+    optRoot = join(tmp, 'opt')
+    await mkdir(join(tmp, 'appdata'))
+    await mkdir(optRoot)
+    recorded = []
+    service = new InstallerService({
+      appSupportDirectory: async () => join(tmp, 'appdata'),
+      helperInstalled: async () => true,
+      appFolderRoot: optRoot,
+      rootFilesystemRoot: root
+    })
+    service.privilegedProcessRunner = async (executable, args) => {
+      recorded.push([executable, ...args])
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+  })
+
+  afterEach(async () => {
+    try {
+      await chmodRecursive(tmp, 0o755)
+      await rm(tmp, { recursive: true, force: true })
+    } catch {
+      // Best effort cleanup.
+    }
+  })
+
+  function manifestEntry(path: string): InstalledManifestEntry {
+    return { path, kind: 'file' }
+  }
+
+  async function rootArchive(name: string, entries: readonly ArchiveEntry[]): Promise<string> {
+    return makeArchive(tmp, name, entries)
+  }
+
+  async function captureInstallFailure(promise: Promise<unknown>): Promise<InstallFailure> {
+    try {
+      await promise
+    } catch (error) {
+      if (error instanceof InstallFailure) return error
+      throw error
+    }
+    throw new Error('expected InstallFailure, but the install resolved')
+  }
+
+  const noManifests = async () => ({
+    own: [] as InstalledManifestEntry[],
+    all: [] as InstalledManifestEntry[][]
+  })
+
+  async function stageTarget(relativePath: string, content = 'foreign'): Promise<string> {
+    const physical = join(root, relativePath)
+    await mkdir(dirname(physical), { recursive: true })
+    await writeFile(physical, content)
+    return physical
+  }
+
+  it('refuses with COLLISION_SYSTEM_PATH when isFileOwnedByPackage owns the target file', async () => {
+    const tool = await makeElf(join(tmp, 'owned-tool'))
+    const archive = await rootArchive('owned.tar.gz', [
+      { path: 'usr/bin/owned-tool', content: await readFile(tool), mode: 0o755 }
+    ])
+    const owned = vi
+      .spyOn(InstallLocationResolver, 'isFileOwnedByPackage')
+      .mockImplementation(async (candidate) => candidate === '/usr/bin/owned-tool')
+    try {
+      const failure = await captureInstallFailure(
+        service.installPackage(archive, InstallType.appFolder, {
+          folderName: 'owned-tool',
+          manifestProvider: noManifests
+        })
+      )
+
+      expect(failure.code).toBe('COLLISION_SYSTEM_PATH')
+      expect(failure.collisions).toEqual([
+        { path: '/usr/bin/owned-tool', reason: 'COLLISION_SYSTEM_PATH' }
+      ])
+      expect(recorded).toEqual([])
+      expect(await exists(archive)).toBe(true)
+    } finally {
+      owned.mockRestore()
+    }
+  }, 20_000)
+
+  it('refuses with COLLISION_CROSS_APP when another app manifest tracks the target', async () => {
+    const tool = await makeElf(join(tmp, 'cross-tool'))
+    const archive = await rootArchive('cross.tar.gz', [
+      { path: 'usr/bin/cross-tool', content: await readFile(tool), mode: 0o755 }
+    ])
+
+    const failure = await captureInstallFailure(
+      service.installPackage(archive, InstallType.appFolder, {
+        folderName: 'cross-tool',
+        manifestProvider: async () => ({
+          own: [],
+          all: [[manifestEntry('/usr/bin/cross-tool')]]
+        })
+      })
+    )
+
+    expect(failure.code).toBe('COLLISION_CROSS_APP')
+    expect(failure.collisions).toEqual([
+      { path: '/usr/bin/cross-tool', reason: 'COLLISION_CROSS_APP' }
+    ])
+    expect(recorded).toEqual([])
+  }, 20_000)
+
+  it('refuses with COLLISION_PROTECTED_PATH for /usr/lib/autopacx/* targets', async () => {
+    const tool = await makeElf(join(tmp, 'protected-tool'))
+    const archive = await rootArchive('protected.tar.gz', [
+      { path: 'usr/bin/protected-tool', content: await readFile(tool), mode: 0o755 },
+      { path: 'usr/lib/autopacx/pwn', content: 'payload', mode: 0o644 }
+    ])
+
+    const failure = await captureInstallFailure(
+      service.installPackage(archive, InstallType.appFolder, {
+        folderName: 'protected-tool',
+        manifestProvider: noManifests
+      })
+    )
+
+    expect(failure.code).toBe('COLLISION_PROTECTED_PATH')
+    expect(failure.collisions).toContainEqual({
+      path: '/usr/lib/autopacx/pwn',
+      reason: 'COLLISION_PROTECTED_PATH'
+    })
+    expect(recorded).toEqual([])
+  }, 20_000)
+
+  it('allows missing targets and targets present in manifestProvider.own', async () => {
+    const missing = await makeElf(join(tmp, 'missing-tool'))
+    const missingArchive = await rootArchive('missing.tar.gz', [
+      { path: 'usr/bin/missing-tool', content: await readFile(missing), mode: 0o755 }
+    ])
+
+    const missingResult = await service.installPackage(missingArchive, InstallType.appFolder, {
+      folderName: 'missing-tool',
+      manifestProvider: noManifests
+    })
+    expect(missingResult.launchCommand).toContain('missing-tool')
+    expect(recorded.at(-1)?.slice(0, 3)).toEqual(['pkexec', HELPER, 'appfolder-root-install'])
+
+    // A pre-existing untracked file is allowed only because this app's own
+    // manifest tracks it (the update-path overwrite rule).
+    await stageTarget('usr/bin/own-tool', 'previous-version')
+    const own = await makeElf(join(tmp, 'own-tool'))
+    const ownArchive = await rootArchive('own.tar.gz', [
+      { path: 'usr/bin/own-tool', content: await readFile(own), mode: 0o755 }
+    ])
+
+    const ownResult = await service.installPackage(ownArchive, InstallType.appFolder, {
+      folderName: 'own-tool',
+      manifestProvider: async () => ({
+        own: [manifestEntry('/usr/bin/own-tool')],
+        all: [[manifestEntry('/usr/bin/own-tool')]]
+      })
+    })
+    expect(ownResult.selectedBinaries).toEqual(['usr/bin/own-tool'])
+    expect(recorded).toHaveLength(2)
+  }, 20_000)
+
+  it('refuses an untracked regular file with COLLISION_UNTRACKED_PATH by default and proceeds with overwriteUntracked', async () => {
+    await stageTarget('usr/bin/untracked-tool', 'foreign-bytes')
+    const tool = await makeElf(join(tmp, 'untracked-tool'))
+    const archive = await rootArchive('untracked.tar.gz', [
+      { path: 'usr/bin/untracked-tool', content: await readFile(tool), mode: 0o755 }
+    ])
+
+    const failure = await captureInstallFailure(
+      service.installPackage(archive, InstallType.appFolder, {
+        folderName: 'untracked-tool',
+        manifestProvider: noManifests
+      })
+    )
+
+    expect(failure.code).toBe('COLLISION_UNTRACKED_PATH')
+    expect(failure.collisions).toEqual([
+      { path: '/usr/bin/untracked-tool', reason: 'COLLISION_UNTRACKED_PATH' }
+    ])
+    expect(recorded).toEqual([])
+    expect(await exists(archive)).toBe(true)
+
+    const result = await service.installPackage(archive, InstallType.appFolder, {
+      folderName: 'untracked-tool',
+      manifestProvider: noManifests,
+      overwriteUntracked: true
+    })
+    expect(result.launchCommand).toContain('untracked-tool')
+    expect(recorded).toHaveLength(1)
+  }, 20_000)
+
+  it('compares paths case-sensitively: Foo does not track foo and different-app Foo does not block foo', async () => {
+    await stageTarget('usr/bin/foo', 'untracked-lowercase')
+    const tool = await makeElf(join(tmp, 'foo'))
+    const archive = await rootArchive('foo-case.tar.gz', [
+      { path: 'usr/bin/foo', content: await readFile(tool), mode: 0o755 }
+    ])
+
+    const failure = await captureInstallFailure(
+      service.installPackage(archive, InstallType.appFolder, {
+        folderName: 'foo',
+        manifestProvider: async () => ({
+          own: [manifestEntry('/usr/bin/Foo')],
+          all: [[manifestEntry('/usr/bin/Foo')]]
+        })
+      })
+    )
+    expect(failure.code).toBe('COLLISION_UNTRACKED_PATH')
+    expect(failure.collisions).toEqual([
+      { path: '/usr/bin/foo', reason: 'COLLISION_UNTRACKED_PATH' }
+    ])
+    expect(recorded).toEqual([])
+
+    const upperTool = await makeElf(join(tmp, 'bar'))
+    const upperArchive = await rootArchive('bar-case.tar.gz', [
+      { path: 'usr/bin/bar', content: await readFile(upperTool), mode: 0o755 }
+    ])
+    const result = await service.installPackage(upperArchive, InstallType.appFolder, {
+      folderName: 'bar',
+      manifestProvider: async () => ({
+        own: [],
+        all: [[manifestEntry('/usr/bin/Bar')]]
+      })
+    })
+    expect(result.selectedBinaries).toEqual(['usr/bin/bar'])
+    expect(recorded).toHaveLength(1)
+  }, 20_000)
+
+  it('names every refused path in the InstallFailure message and collisions list', async () => {
+    await stageTarget('usr/bin/first', 'foreign-bytes')
+    const tool = await makeElf(join(tmp, 'first'))
+    const archive = await rootArchive('multi-collision.tar.gz', [
+      { path: 'usr/bin/first', content: await readFile(tool), mode: 0o755 },
+      { path: 'usr/lib/autopacx/second', content: 'payload', mode: 0o644 }
+    ])
+
+    const failure = await captureInstallFailure(
+      service.installPackage(archive, InstallType.appFolder, {
+        folderName: 'first',
+        manifestProvider: noManifests
+      })
+    )
+
+    expect(failure.collisions.map((collision) => collision.path).sort()).toEqual([
+      '/usr/bin/first',
+      '/usr/lib/autopacx/second'
+    ])
+    expect(failure.message).toContain('/usr/bin/first')
+    expect(failure.message).toContain('/usr/lib/autopacx/second')
+    expect(recorded).toEqual([])
   }, 20_000)
 })
 
@@ -653,6 +1641,10 @@ describe('InstallerService.uninstallPackage appFolder', () => {
     launchCommand?: string | null
     targetPath?: string | null
     linkPaths?: string[]
+    selectedBinaries?: string[]
+    installedManifest?: InstalledManifestEntry[]
+    createdDirs?: string[]
+    manifestIncomplete?: boolean
   }): TrackedApp {
     return new TrackedApp({
       repoOwner: 'owner',
@@ -662,8 +1654,23 @@ describe('InstallerService.uninstallPackage appFolder', () => {
       launchCommand: init.launchCommand ?? null,
       targetPath: init.targetPath ?? null,
       linkPaths: init.linkPaths,
+      selectedBinaries: init.selectedBinaries,
+      installedManifest: init.installedManifest,
+      createdDirs: init.createdDirs,
+      manifestIncomplete: init.manifestIncomplete,
       createdAt: new Date(2024, 0, 1)
     })
+  }
+
+  /** Resolves the InstallFailure an uninstall threw, or fails the test. */
+  async function refusalOf(promise: Promise<unknown>): Promise<InstallFailure> {
+    try {
+      await promise
+    } catch (error) {
+      if (error instanceof InstallFailure) return error
+      throw error
+    }
+    throw new Error('expected InstallFailure, but the uninstall resolved')
   }
 
   beforeEach(async () => {
@@ -695,6 +1702,27 @@ describe('InstallerService.uninstallPackage appFolder', () => {
     // folder root in targetPath, the launcher under it, the linked binaries.
     await service.uninstallPackage(
       appFolderApp({ targetPath: '/opt/my-app', launchCommand: '/opt/my-app/bin/my-app' })
+    )
+
+    expect(recorded).toEqual([
+      [
+        'pkexec',
+        HELPER,
+        'appfolder-remove',
+        '/opt/my-app',
+        '/usr/share/applications/my-app.desktop',
+        '/usr/bin/my-app'
+      ]
+    ])
+  }, 20_000)
+
+  it('removes a legacy nested install through the unchanged appfolder-remove argv', async () => {
+    await service.uninstallPackage(
+      appFolderApp({
+        targetPath: '/opt/my-app',
+        launchCommand: '/opt/my-app/opt/my-app/usr/bin/my-app',
+        linkPaths: ['/usr/bin/my-app']
+      })
     )
 
     expect(recorded).toEqual([
@@ -744,11 +1772,11 @@ describe('InstallerService.uninstallPackage appFolder', () => {
     ])
   }, 20_000)
 
-  it('refuses when no installed path is stored and makes no privileged call', async () => {
-    await expect(service.uninstallPackage(appFolderApp({}))).rejects.toThrow(
-      'no installed path is stored'
-    )
+  it('refuses a manifest-less appFolder record with no stored path and makes no privileged call', async () => {
+    const failure = await refusalOf(service.uninstallPackage(appFolderApp({})))
 
+    expect(failure.code).toBe('MANIFEST_MISSING')
+    expect(failure.message).toContain('manual')
     expect(recorded).toEqual([])
   })
 
@@ -763,13 +1791,175 @@ describe('InstallerService.uninstallPackage appFolder', () => {
     expect(recorded).toEqual([])
   })
 
-  it('rejects a targetPath that is not the /opt folder itself and makes no privileged call', async () => {
-    await expect(
+  it('refuses a targetPath that is not an /opt anchor and makes no privileged call', async () => {
+    const failure = await refusalOf(
       service.uninstallPackage(appFolderApp({ targetPath: '/usr/local/bin/tool' }))
-    ).rejects.toThrow('Cannot uninstall this app: no installed path is stored for this app.')
+    )
 
+    expect(failure.code).toBe('MANIFEST_MISSING')
+    expect(failure.message).toContain('manifest is missing')
     expect(recorded).toEqual([])
   })
+
+  it('removes a root-placed app with kind-prefixed argv from its manifest, created dirs and desktop entry', async () => {
+    await service.uninstallPackage(
+      appFolderApp({
+        targetPath: '/opt/my-app',
+        launchCommand: '/usr/bin/my-app',
+        selectedBinaries: ['usr/bin/my-app'],
+        installedManifest: [
+          { path: '/usr/bin/my-app', kind: 'file' },
+          { path: '/usr/lib/my-app/lib.so', kind: 'file' },
+          { path: '/usr/bin/my-app-cli', kind: 'link', symlinkTarget: '/usr/bin/my-app' }
+        ],
+        createdDirs: [
+          '/usr/lib/my-app',
+          '/usr/share/my-app/icons/deep',
+          '/usr/share/my-app/icons'
+        ]
+      })
+    )
+
+    expect(recorded).toEqual([
+      [
+        'pkexec',
+        HELPER,
+        'appfolder-root-remove',
+        'file:/usr/bin/my-app',
+        'file:/usr/lib/my-app/lib.so',
+        'file:/usr/share/applications/my-app.desktop',
+        'link:/usr/bin/my-app-cli',
+        'dir:/usr/share/my-app/icons/deep',
+        'dir:/usr/share/my-app/icons',
+        'dir:/usr/lib/my-app'
+      ]
+    ])
+    expect(recorded.some((call) => call.includes('appfolder-remove'))).toBe(false)
+  }, 20_000)
+
+  it('refuses a root-placed record with an empty manifest, naming manual cleanup paths and making no privileged call', async () => {
+    const failure = await refusalOf(
+      service.uninstallPackage(
+        appFolderApp({
+          targetPath: '/opt/my-app',
+          launchCommand: '/usr/bin/my-app --flag',
+          selectedBinaries: ['usr/bin/my-app', 'usr/lib/my-app/helper'],
+          installedManifest: []
+        })
+      )
+    )
+
+    expect(failure.code).toBe('MANIFEST_MISSING')
+    expect(failure.message).toContain('/usr/bin/my-app')
+    expect(failure.message).toContain('/usr/lib/my-app/helper')
+    expect(recorded).toEqual([])
+  })
+
+  it('refuses a manifest with a dropped corrupt entry instead of removing the valid subset', async () => {
+    const hydrated = TrackedApp.fromMap({
+      repo_owner: 'owner',
+      repo_name: 'my-app',
+      display_name: 'My App',
+      install_type: 'appFolder',
+      launch_command: '/usr/bin/my-app',
+      target_path: '/opt/my-app',
+      created_at: '2024-01-01T00:00:00.000Z',
+      selected_binaries: ['usr/bin/my-app'],
+      installed_manifest: [
+        { path: '/usr/bin/my-app', kind: 'file' },
+        { path: 'relative/corrupt', kind: 'file' }
+      ]
+    })
+
+    expect(hydrated.manifestIncomplete).toBe(true)
+    expect(hydrated.installedManifest).toEqual([{ path: '/usr/bin/my-app', kind: 'file' }])
+    expect(TrackedApp.fromMap(hydrated.toMap()).manifestIncomplete).toBe(true)
+
+    const failure = await refusalOf(service.uninstallPackage(hydrated))
+
+    expect(failure.code).toBe('MANIFEST_MISSING')
+    expect(failure.message).toContain('incomplete')
+    expect(recorded).toEqual([])
+  })
+
+  it('branches on the manifest truth table, including null launchCommand and incomplete flags', async () => {
+    const rows: readonly {
+      label: string
+      launchCommand: string | null
+      targetPath: string | null
+      manifest: InstalledManifestEntry[]
+      manifestIncomplete?: boolean
+      expected: 'root-remove' | 'refuse' | 'legacy-remove'
+    }[] = [
+      {
+        label: 'null launch with non-/opt anchor refuses',
+        launchCommand: null,
+        targetPath: '/srv/my-app',
+        manifest: [],
+        expected: 'refuse'
+      },
+      {
+        label: 'null launch with /opt anchor is legacy-shaped',
+        launchCommand: null,
+        targetPath: '/opt/my-app',
+        manifest: [],
+        expected: 'legacy-remove'
+      },
+      {
+        label: 'empty complete manifest with root launch refuses',
+        launchCommand: '/usr/bin/my-app',
+        targetPath: '/opt/my-app',
+        manifest: [],
+        expected: 'refuse'
+      },
+      {
+        label: 'manifestIncomplete alone with a valid manifest refuses',
+        launchCommand: '/usr/bin/my-app',
+        targetPath: '/opt/my-app',
+        manifest: [{ path: '/usr/bin/my-app', kind: 'file' }],
+        manifestIncomplete: true,
+        expected: 'refuse'
+      },
+      {
+        label: 'manifestIncomplete with an empty manifest refuses',
+        launchCommand: '/usr/bin/my-app',
+        targetPath: '/opt/my-app',
+        manifest: [],
+        manifestIncomplete: true,
+        expected: 'refuse'
+      },
+      {
+        label: 'non-empty complete manifest removes through the root verb',
+        launchCommand: '/usr/bin/my-app',
+        targetPath: '/opt/my-app',
+        manifest: [{ path: '/usr/bin/my-app', kind: 'file' }],
+        expected: 'root-remove'
+      }
+    ]
+
+    for (const row of rows) {
+      recorded.length = 0
+      const app = appFolderApp({
+        launchCommand: row.launchCommand,
+        targetPath: row.targetPath,
+        installedManifest: row.manifest,
+        manifestIncomplete: row.manifestIncomplete
+      })
+      if (row.expected === 'refuse') {
+        const failure = await refusalOf(service.uninstallPackage(app))
+        expect(failure.code, row.label).toBe('MANIFEST_MISSING')
+        expect(recorded, row.label).toEqual([])
+      } else {
+        await service.uninstallPackage(app)
+        const verb = recorded[0]?.[2]
+        if (row.expected === 'root-remove') {
+          expect(verb, row.label).toBe('appfolder-root-remove')
+        } else {
+          expect(verb, row.label).toBe('appfolder-remove')
+        }
+      }
+    }
+  }, 20_000)
 })
 
 describe('InstallerService.installPackage binary', () => {
@@ -3425,5 +4615,78 @@ describe('InstallerService apt lock retry', () => {
     // ONE slot covers the retry: the lock is re-attempted while the queue is
     // still held, so no other package operation can slip in between attempts.
     expect(runSpy).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('InstallResult manifest fields', () => {
+  interface InstallerFake {
+    installPackage(filePath: string, type: InstallType): Promise<InstallResult>
+    lastResult(): InstallResult | null
+  }
+
+  /**
+   * Self-contained installer fake: stores the InstallResult the install hands
+   * back and returns it verbatim, standing in for a caller that keeps the
+   * result. No AppService or store is involved.
+   */
+  function makeInstallerFake(result: InstallResult): InstallerFake {
+    let stored: InstallResult | null = null
+    return {
+      async installPackage() {
+        stored = result
+        return result
+      },
+      lastResult: () => stored
+    }
+  }
+
+  it('round-trips installedManifest and createdDirs through an installer fake', async () => {
+    const hash = 'a'.repeat(64)
+    const manifest: InstalledManifestEntry[] = [
+      { path: '/usr/bin/my-app', kind: 'file', role: 'binary', sha256: hash },
+      { path: '/usr/share/my-app', kind: 'dir', role: 'created-dir' },
+      { path: '/usr/share/applications/my-app.desktop', kind: 'file', role: 'desktop' },
+      { path: '/usr/bin/my-app-link', kind: 'link', symlinkTarget: '/usr/bin/my-app' }
+    ]
+    const createdDirs = ['/usr/share/my-app', '/usr/share/applications']
+    const result: InstallResult = {
+      launchCommand: '/opt/my-app/usr/bin/my-app',
+      packageName: null,
+      installedManifest: manifest,
+      createdDirs
+    }
+
+    const fake = makeInstallerFake(result)
+    const returned = await fake.installPackage('/tmp/my-app.tar.gz', InstallType.appFolder)
+
+    expect(returned.installedManifest).toEqual(manifest)
+    expect(returned.createdDirs).toEqual(createdDirs)
+
+    const stored = fake.lastResult()
+    expect(stored?.installedManifest).toEqual(manifest)
+    expect(stored?.createdDirs).toEqual(createdDirs)
+    // The entry shape survives the round-trip with every optional field intact.
+    expect(stored?.installedManifest).toEqual([
+      { path: '/usr/bin/my-app', kind: 'file', role: 'binary', sha256: hash },
+      { path: '/usr/share/my-app', kind: 'dir', role: 'created-dir' },
+      { path: '/usr/share/applications/my-app.desktop', kind: 'file', role: 'desktop' },
+      { path: '/usr/bin/my-app-link', kind: 'link', symlinkTarget: '/usr/bin/my-app' }
+    ])
+  })
+
+  it('leaves legacy results without the manifest fields valid for existing callers', async () => {
+    const legacy: InstallResult = {
+      launchCommand: '/opt/my-app/bin/my-app',
+      packageName: null,
+      selectedBinaries: ['bin/my-app'],
+      linkPaths: ['/usr/bin/my-app']
+    }
+
+    const fake = makeInstallerFake(legacy)
+    const returned = await fake.installPackage('/tmp/legacy.tar.gz', InstallType.appFolder)
+
+    expect(returned).toEqual(legacy)
+    expect(returned.installedManifest).toBeUndefined()
+    expect(returned.createdDirs).toBeUndefined()
   })
 })

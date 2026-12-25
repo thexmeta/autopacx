@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 PlebOne
 
+import { spawnSync } from 'node:child_process'
 import { posix } from 'node:path'
 
 /**
@@ -29,6 +30,8 @@ export const HELPER_VERBS = [
   'rpm-remove',
   'atomic-install',
   'appfolder-install',
+  'appfolder-root-install',
+  'appfolder-root-remove',
   'appfolder-remove',
   'pacstall-install',
   'pacstall-remove',
@@ -63,11 +66,46 @@ export const SYSTEM_INSTALL_ROOTS = [
   '/opt'
 ] as const
 
+/**
+ * Roots root-placement verbs may write into. `/bin` is excluded because on
+ * usrmerge systems it is a compatibility symlink to `/usr/bin`, so a bare
+ * archive's `bin/<x>` sibling would be placed through a shared link instead of
+ * a real directory.
+ */
+export const ROOT_PLACEMENT_INSTALL_ROOTS = SYSTEM_INSTALL_ROOTS.filter(
+  (root) => root !== '/bin'
+)
+
 /** The only root an app folder tree may be installed under. */
 export const APP_FOLDER_ROOT = '/opt'
 
 /** Marker file the helper writes into every tree it installs under /opt. */
 export const APP_FOLDER_MARKER = '.autopacx-appfolder'
+
+/**
+ * The first helper version that understands the root-follow verbs. Named in
+ * every refusal message when the installed helper is too old.
+ */
+export const MIN_HELPER_VERSION = '0.2.5'
+
+/** Roots under which a root-placement target is always refused. */
+export const PROTECTED_INSTALL_ROOTS = [
+  '/usr/lib/autopacx',
+  '/etc/polkit-1',
+  '/usr/share/polkit-1'
+] as const
+
+/** Package-manager executables root placement may never overwrite. */
+export const PROTECTED_PACKAGE_MANAGER_BINARIES = [
+  '/usr/bin/apt',
+  '/usr/bin/apt-cache',
+  '/usr/bin/apt-get',
+  '/usr/bin/dpkg',
+  '/usr/bin/dpkg-deb',
+  '/usr/bin/dpkg-query',
+  '/usr/bin/rpm',
+  '/usr/bin/pacstall'
+] as const
 
 /**
  * An app folder destination is exactly `/opt/<one component>`, using the
@@ -179,6 +217,66 @@ export function isArchiveRelativePath(candidate: string): boolean {
   if (candidate.includes('\\')) return false
   if (hasControlCharacter(candidate)) return false
   return !candidate.split('/').some((segment) => segment === '..')
+}
+
+/** Whether `candidate` has an empty or `.` path segment. */
+function hasDotOrEmptySegment(candidate: string): boolean {
+  return candidate.split('/').some((segment) => segment === '' || segment === '.')
+}
+
+/**
+ * Why a root-placement target is refused, or `null` when it is allowed.
+ *
+ * A root-placement target is an absolute path joined under `/` from an archive
+ * member. It must live under {@link ROOT_PLACEMENT_INSTALL_ROOTS}, have at least
+ * two components (never `/` or a top-level directory) and stay out of the helper,
+ * polkit and package-manager paths.
+ */
+function rootPlacementTargetError(candidate: string): string | null {
+  if (!posix.isAbsolute(candidate)) return 'target must be absolute'
+  const target = posix.normalize(candidate)
+  if (target === '/') return 'target must not be /'
+  const segments = target.split('/').filter((segment) => segment.length > 0)
+  if (segments.length < 2) return 'target must not be a top-level directory'
+  if (PROTECTED_INSTALL_ROOTS.some((root) => isUnderRoot(root, target))) {
+    return 'target is under a protected path'
+  }
+  if ((PROTECTED_PACKAGE_MANAGER_BINARIES as readonly string[]).includes(target)) {
+    return 'target is a protected package-manager binary'
+  }
+  if (!isUnderAny(ROOT_PLACEMENT_INSTALL_ROOTS, target)) {
+    return 'target is outside the allowed install directories'
+  }
+  return null
+}
+
+/**
+ * Why an `appfolder-root-remove` target is refused, or `null` when allowed.
+ *
+ * Removal targets are absolute, lexically normalised (no empty, `.` or `..`
+ * segments and no trailing slash), never `/` or a top-level directory, under
+ * {@link ROOT_PLACEMENT_INSTALL_ROOTS} and outside the protected roots/package
+ * managers. The shell helper mirrors these checks without resolving symlinks,
+ * so `lstat`-only unlinking can never follow a link out of the allowlist.
+ */
+function appFolderRootRemoveTargetError(candidate: string): string | null {
+  if (!posix.isAbsolute(candidate)) return 'appfolder-root-remove paths must be absolute paths'
+  if (candidate === '/') return 'appfolder-root-remove path must not be /'
+  const segments = candidate.split('/').slice(1)
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    return 'appfolder-root-remove path must not contain empty, . or .. segments'
+  }
+  if (segments.length < 2) return 'appfolder-root-remove path must not be a top-level directory'
+  if (PROTECTED_INSTALL_ROOTS.some((root) => isUnderRoot(root, candidate))) {
+    return 'appfolder-root-remove path is under a protected path'
+  }
+  if ((PROTECTED_PACKAGE_MANAGER_BINARIES as readonly string[]).includes(candidate)) {
+    return 'appfolder-root-remove path is a protected package-manager binary'
+  }
+  if (!isUnderAny(ROOT_PLACEMENT_INSTALL_ROOTS, candidate)) {
+    return 'appfolder-root-remove path is outside the allowed install directories'
+  }
+  return null
 }
 
 /** The only group a rebuilt desktop entry may carry. */
@@ -325,10 +423,14 @@ export function validateHelperInvocation(
     }
 
     case 'appfolder-install': {
+      // REQ-071: the strip-prefix positional sits immediately after
+      // desktop-dest (contract-t1-detection-strip-transform-t2-helper-mirror-validation).
+      // Empty means no strip (whole-tree copy); non-empty must be a valid
+      // archive-relative path. The shell twin lives in resources/autopacx-helper.
       const usage =
-        'appfolder-install expects <archive> <dest-dir> <desktop-src> <desktop-dest> <binary-relpath> <symlink> [...]'
-      if (args.length < 6 || (args.length - 4) % 2 !== 0) return usage
-      const [archiveSrc, destDir, desktopSrc, desktopDest] = args
+        'appfolder-install expects <archive> <dest-dir> <desktop-src> <desktop-dest> <strip-prefix-or-empty> <binary-relpath> <symlink> [...]'
+      if (args.length < 7 || (args.length - 5) % 2 !== 0) return usage
+      const [archiveSrc, destDir, desktopSrc, desktopDest, stripPrefix] = args
       if (!isAbsoluteWithoutLeadingDash(archiveSrc)) {
         return 'appfolder-install archive path must be an absolute path'
       }
@@ -344,7 +446,10 @@ export function validateHelperInvocation(
       if (!posix.isAbsolute(desktopDest) || !isUnderAny(policy.installRoots, desktopDest)) {
         return 'appfolder-install desktop destination is outside the allowed install directories'
       }
-      for (let i = 4; i < args.length; i += 2) {
+      if (stripPrefix !== '' && !isArchiveRelativePath(stripPrefix)) {
+        return 'appfolder-install strip prefix must be empty or a relative path without .. or backslashes'
+      }
+      for (let i = 5; i < args.length; i += 2) {
         const binaryRelPath = args[i]
         const symlinkPath = args[i + 1]
         if (!isArchiveRelativePath(binaryRelPath)) {
@@ -366,6 +471,116 @@ export function validateHelperInvocation(
         if (linkState?.kind === 'symlink' && !isUnderRoot(destDir, linkState.target)) {
           return 'appfolder-install symlink points outside the app tree'
         }
+      }
+      return null
+    }
+
+    case 'appfolder-root-install': {
+      const usage =
+        'appfolder-root-install expects <archive> <desktop-src> <desktop-dest> <strip-prefix-or-empty> <file:member-relpath> [...]'
+      if (args.length < 5) return usage
+      const [archiveSrc, desktopSrc, desktopDest, stripPrefix] = args
+      if (!isAbsoluteWithoutLeadingDash(archiveSrc)) {
+        return 'appfolder-root-install archive path must be an absolute path'
+      }
+      if (!isUnderAny(policy.downloadRoots, archiveSrc)) {
+        return 'appfolder-root-install archive is outside the downloads directory'
+      }
+      if (!posix.isAbsolute(desktopSrc) || !isUnderAny(policy.downloadRoots, desktopSrc)) {
+        return 'appfolder-root-install desktop source is outside the downloads directory'
+      }
+      if (!posix.isAbsolute(desktopDest)) {
+        return 'appfolder-root-install desktop destination must be an absolute path'
+      }
+      const desktopError = rootPlacementTargetError(desktopDest)
+      if (desktopError !== null) {
+        if (desktopError === 'target must not be /') {
+          return 'appfolder-root-install desktop destination must not be /'
+        }
+        if (desktopError === 'target must not be a top-level directory') {
+          return 'appfolder-root-install desktop destination must not be a top-level directory'
+        }
+        if (
+          desktopError === 'target is under a protected path' ||
+          desktopError === 'target is a protected package-manager binary'
+        ) {
+          return 'appfolder-root-install desktop destination is under a protected path'
+        }
+        return 'appfolder-root-install desktop destination is outside the allowed install directories'
+      }
+      if (
+        stripPrefix !== '' &&
+        (!isArchiveRelativePath(stripPrefix) || hasDotOrEmptySegment(stripPrefix))
+      ) {
+        return 'appfolder-root-install strip prefix must be empty or a relative path without .. or backslashes'
+      }
+      for (let i = 4; i < args.length; i += 1) {
+        const fileArg = args[i]
+        if (!fileArg.startsWith('file:')) {
+          return 'appfolder-root-install file argument must start with file:'
+        }
+        const member = fileArg.slice('file:'.length)
+        if (!isArchiveRelativePath(member) || hasDotOrEmptySegment(member)) {
+          return 'appfolder-root-install file path must be relative without .. or backslashes'
+        }
+        let rel = member
+        if (stripPrefix !== '') {
+          if (!member.startsWith(`${stripPrefix}/`)) {
+            return 'appfolder-root-install member is not under the strip prefix'
+          }
+          rel = member.slice(stripPrefix.length + 1)
+          if (!isArchiveRelativePath(rel) || hasDotOrEmptySegment(rel)) {
+            return 'appfolder-root-install file path must be relative without .. or backslashes'
+          }
+        }
+        const error = rootPlacementTargetError(`/${rel}`)
+        if (error !== null) {
+          if (error === 'target must not be /') {
+            return 'appfolder-root-install target must not be /'
+          }
+          if (error === 'target must not be a top-level directory') {
+            return 'appfolder-root-install target must not be a top-level directory'
+          }
+          if (
+            error === 'target is under a protected path' ||
+            error === 'target is a protected package-manager binary'
+          ) {
+            return 'appfolder-root-install target is under a protected path'
+          }
+          return 'appfolder-root-install target is outside the allowed install directories'
+        }
+      }
+      return null
+    }
+
+    case 'appfolder-root-remove': {
+      if (args.length < 1) {
+        return 'appfolder-root-remove expects at least one <kind>:<path> argument'
+      }
+      // The group order is fixed: files, then links, then dirs — dir entries
+      // last so deepest-first pruning sees their files already unlinked.
+      let lastGroupRank = 0
+      for (const arg of args) {
+        let groupRank: number
+        let target: string
+        if (arg.startsWith('file:')) {
+          groupRank = 1
+          target = arg.slice('file:'.length)
+        } else if (arg.startsWith('link:')) {
+          groupRank = 2
+          target = arg.slice('link:'.length)
+        } else if (arg.startsWith('dir:')) {
+          groupRank = 3
+          target = arg.slice('dir:'.length)
+        } else {
+          return 'appfolder-root-remove argument must start with file:, link: or dir:'
+        }
+        if (groupRank < lastGroupRank) {
+          return 'appfolder-root-remove arguments must be grouped file:, link:, dir: in that order'
+        }
+        lastGroupRank = groupRank
+        const error = appFolderRootRemoveTargetError(target)
+        if (error !== null) return error
       }
       return null
     }
@@ -423,4 +638,99 @@ export function validateHelperInvocation(
       return null
     }
   }
+}
+
+/** What one unprivileged capability probe sees. */
+export interface RootFollowProbeOutput {
+  readonly status: number | null
+  readonly stderr: string
+}
+
+/** Outcome of checking whether the installed helper understands the root verb. */
+export type RootFollowCapability =
+  | { readonly supported: true }
+  | {
+      readonly supported: false
+      readonly code: 'HELPER_UNSUPPORTED'
+      readonly minHelperVersion: string
+      readonly message: string
+    }
+
+/** Injectable runner for {@link probeRootFollowCapability}; defaults to a direct spawn. */
+export type RootFollowProbeRunner = (
+  helperPath: string,
+  args: readonly string[]
+) => RootFollowProbeOutput
+
+export interface RootFollowProbeOptions {
+  readonly helperPath?: string
+  readonly runProbe?: RootFollowProbeRunner
+}
+
+/**
+ * Direct, unprivileged spawn of the helper (never `pkexec`). The probe runs the
+ * root verb with no arguments: an older helper falls into its unknown-verb
+ * branch and prints `unknown verb` with exit code 2, while a newer helper
+ * answers with a usage error, which exit code alone cannot distinguish.
+ */
+function defaultRootFollowProbeRunner(
+  helperPath: string,
+  args: readonly string[]
+): RootFollowProbeOutput {
+  try {
+    const result = spawnSync(helperPath, [...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    return {
+      status: result.pid === 0 ? null : result.status,
+      stderr: typeof result.stderr === 'string' ? result.stderr : ''
+    }
+  } catch (error) {
+    return { status: null, stderr: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Memoised results keyed by helper path: the probe runs at most once per install. */
+const rootFollowProbeCache = new Map<
+  string,
+  { readonly runner: RootFollowProbeRunner; readonly result: RootFollowCapability }
+>()
+
+/**
+ * Checks whether the installed helper supports `appfolder-root-install`.
+ *
+ * Runs unprivileged with no `pkexec`, at most once for a given helper path and
+ * runner. An `unknown verb` stderr (or a helper that cannot be spawned) is a
+ * typed refusal naming {@link MIN_HELPER_VERSION}; it is never a legacy-placement
+ * signal.
+ */
+export function probeRootFollowCapability(
+  options: RootFollowProbeOptions = {}
+): RootFollowCapability {
+  const helperPath = options.helperPath ?? AUTOPACX_HELPER_PATH
+  const runner = options.runProbe ?? defaultRootFollowProbeRunner
+  const cached = rootFollowProbeCache.get(helperPath)
+  if (cached !== undefined && cached.runner === runner) return cached.result
+
+  let output: RootFollowProbeOutput
+  try {
+    output = runner(helperPath, ['appfolder-root-install'])
+  } catch (error) {
+    output = { status: null, stderr: error instanceof Error ? error.message : String(error) }
+  }
+  const unsupported = output.status === null || output.stderr.includes('unknown verb')
+  const result: RootFollowCapability = unsupported
+    ? {
+        supported: false,
+        code: 'HELPER_UNSUPPORTED',
+        minHelperVersion: MIN_HELPER_VERSION,
+        message:
+          `Root-follow install requires autopacx-helper version ${MIN_HELPER_VERSION} or newer ` +
+          'with appfolder-root-install support; the installed helper does not support it. ' +
+          'Upgrade AutoPacX so the privileged helper is updated.'
+      }
+    : { supported: true }
+  rootFollowProbeCache.set(helperPath, { runner, result })
+  return result
 }

@@ -100,6 +100,64 @@ valid_package() {
 APPFOLDER_ROOT="/opt"
 APPFOLDER_MARKER=".autopacx-appfolder"
 
+# Root-placement allowlist and denylist. Kept separate from INSTALL_ROOTS so a
+# per-user home directory can never be a root-placement target.
+ROOT_INSTALL_ROOTS="/usr/local/bin /usr/bin /usr/local/lib /usr/lib /usr/share"
+ROOT_INSTALL_ROOTS="$ROOT_INSTALL_ROOTS /opt"
+PROTECTED_INSTALL_ROOTS="/usr/lib/autopacx /etc/polkit-1 /usr/share/polkit-1"
+PROTECTED_BINARIES="/usr/bin/apt /usr/bin/apt-cache /usr/bin/apt-get /usr/bin/dpkg /usr/bin/dpkg-deb /usr/bin/dpkg-query /usr/bin/rpm /usr/bin/pacstall"
+# Prefix prepended to every root-install target; empty in production so files
+# land at the filesystem root, rewritten to a scratch root by the exec tests.
+ROOT_DEST_PREFIX=""
+
+# A root-placement target: absolute, not /, not a top-level directory, under
+# ROOT_INSTALL_ROOTS and outside the protected roots and package managers.
+valid_root_target() {
+    case "$1" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    [ "$1" != "/" ] || return 1
+    _root_trim="${1#/}"
+    case "$_root_trim" in
+        */*) ;;
+        *) return 1 ;;
+    esac
+    under_any "$1" $ROOT_INSTALL_ROOTS || return 1
+    for _forbidden in $PROTECTED_INSTALL_ROOTS; do
+        if under "$_forbidden" "$1"; then
+            return 1
+        fi
+    done
+    for _forbidden in $PROTECTED_BINARIES; do
+        if [ "$1" = "$_forbidden" ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# Structural half of a root-remove target: absolute, not /, normalised (no //
+# or trailing /, no . or .. segment) and not a top-level directory. Returns a
+# distinct code per refusal so the handler can report the exact rule.
+valid_root_remove_shape() {
+    case "$1" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    [ "$1" != "/" ] || return 2
+    case "$1" in
+        */ | *//*) return 3 ;;
+    esac
+    case "/${1#/}/" in
+        */./* | */../*) return 3 ;;
+    esac
+    case "$1" in
+        /*/*) return 0 ;;
+        *) return 4 ;;
+    esac
+}
+
 # Exactly /opt/<name>: one component, package-name grammar, nothing nested and
 # no other install root (so /usr/share or /opt/a/b is never a destination).
 valid_appfolder_dest() {
@@ -196,14 +254,14 @@ atomic-install)
     ;;
 
 appfolder-install)
-    if [ "$#" -lt 6 ] || [ $(( ($# - 4) % 2 )) -ne 0 ]; then
-        fail "appfolder-install expects <archive> <dest-dir> <desktop-src> <desktop-dest> <binary-relpath> <symlink> [...]"
+    if [ "$#" -lt 7 ] || [ $(( ($# - 5) % 2 )) -ne 0 ]; then
+        fail "appfolder-install expects <archive> <dest-dir> <desktop-src> <desktop-dest> <strip-prefix> <binary-relpath> <symlink> [...]"
     fi
     archive_src="$(canon "$1")"
     dest_dir="$(canon "$2")"
     desktop_src="$(canon "$3")"
     desktop_dest="$(canon "$4")"
-    primary_rel="$5"
+    strip_prefix="$5"
     under_any "$archive_src" $DOWNLOAD_ROOTS || fail "appfolder-install archive is outside the downloads directory"
     [ -f "$archive_src" ] || fail "appfolder-install archive is not a regular file"
     # Exactly /opt/<name>: no nested path and no other install root, so this can
@@ -212,6 +270,12 @@ appfolder-install)
     under_any "$desktop_src" $DOWNLOAD_ROOTS || fail "appfolder-install desktop source is outside the downloads directory"
     [ -f "$desktop_src" ] || fail "appfolder-install desktop source is not a regular file"
     under_any "$desktop_dest" $INSTALL_ROOTS || fail "appfolder-install desktop destination is outside the allowed install directories"
+    # A non-empty strip names the subtree inside the archive to install as the
+    # app folder (e.g. opt/<folder>); empty means the archive root is the tree.
+    # It is checked before any destination is touched.
+    if [ -n "$strip_prefix" ]; then
+        valid_relpath "$strip_prefix" || fail "appfolder-install strip prefix must be relative without .. or backslashes"
+    fi
 
     # A pre-existing destination is replaced only when a previous autopacx
     # install left its marker; an unmarked /opt/<name> belongs to somebody else
@@ -240,7 +304,10 @@ appfolder-install)
     # apply the collision rule against the directory the link will point at, so
     # a stale link to an earlier install is accepted while somebody else's binary
     # or an unrelated link is refused.
-    shift 4
+    shift 5
+    # The first pair's binary is the entry point the desktop Exec launches; every
+    # relpath is dest-relative, so a stripped archive is named without its prefix.
+    primary_rel="$1"
     _seen_links=" "
     while [ "$#" -gt 0 ]; do
         rel="$1"
@@ -348,6 +415,15 @@ CONTROL_CHECK
     done > "$work/escaped"
     [ ! -s "$work/escaped" ] || fail "appfolder-install archive contains a symlink that escapes the extraction directory"
 
+    # A non-empty strip must name a directory in the archive; checked before the
+    # existing destination is removed so a bad strip prefix cannot leave it gone.
+    if [ -n "$strip_prefix" ]; then
+        [ -d "$extract/$strip_prefix" ] || fail "appfolder-install strip prefix is not a directory in the archive"
+        copy_source="$extract/$strip_prefix/."
+    else
+        copy_source="$extract/."
+    fi
+
     if [ -e "$dest_dir" ]; then
         /usr/bin/rm -rf -- "$dest_dir" || fail "appfolder-install could not replace the destination"
     fi
@@ -355,7 +431,7 @@ CONTROL_CHECK
     tab="$(printf '\t')"
     # Hidden entries too; the archive's own symlinks are dropped afterwards
     # because a tree under /opt never needs one and a link could reach outside.
-    /usr/bin/cp -a -- "$extract/." "$dest_dir/" || fail "appfolder-install could not populate the destination"
+    /usr/bin/cp -a -- "$copy_source" "$dest_dir/" || fail "appfolder-install could not populate the destination"
     /usr/bin/find "$dest_dir" -type l -delete || fail "appfolder-install could not drop archive symlinks"
     /usr/bin/find "$dest_dir" ! -type f ! -type d ! -type l -delete || fail "appfolder-install could not drop special files"
     : > "$dest_dir/$APPFOLDER_MARKER" || fail "appfolder-install cannot write the ownership marker"
@@ -426,6 +502,309 @@ CONTROL_CHECK
     /usr/bin/chown root:root -- "$desktop_dest.autopacx-new" || fail "appfolder-install could not set desktop entry ownership"
     /usr/bin/chmod 644 -- "$desktop_dest.autopacx-new" || fail "appfolder-install could not set desktop entry mode"
     /usr/bin/mv -f -- "$desktop_dest.autopacx-new" "$desktop_dest" || fail "appfolder-install could not install the desktop entry"
+    ;;
+
+appfolder-root-install)
+    if [ "$#" -lt 5 ]; then
+        fail "appfolder-root-install expects <archive> <desktop-src> <desktop-dest> <strip-prefix-or-empty> <file:member-relpath> [...]"
+    fi
+    archive_src="$(canon "$1")"
+    desktop_src="$(canon "$2")"
+    desktop_dest="$(canon "$3")"
+    strip_prefix="$4"
+    under_any "$archive_src" $DOWNLOAD_ROOTS || fail "appfolder-root-install archive is outside the downloads directory"
+    [ -f "$archive_src" ] || fail "appfolder-root-install archive is not a regular file"
+    under_any "$desktop_src" $DOWNLOAD_ROOTS || fail "appfolder-root-install desktop source is outside the downloads directory"
+    [ -f "$desktop_src" ] || fail "appfolder-root-install desktop source is not a regular file"
+    [ "$desktop_dest" != "/" ] || fail "appfolder-root-install desktop destination must not be /"
+    valid_root_target "$desktop_dest" || fail "appfolder-root-install desktop destination is outside the allowed install directories"
+    if [ -n "$strip_prefix" ]; then
+        valid_relpath "$strip_prefix" || fail "appfolder-root-install strip prefix must be relative without .. or backslashes"
+        case "/$strip_prefix/" in
+            *//* | */./*) fail "appfolder-root-install strip prefix must be relative without .. or backslashes" ;;
+        esac
+    fi
+
+    staging_root="$(canon "$APP_DATA/staging")"
+    /usr/bin/mkdir -p -- "$staging_root" || fail "appfolder-root-install cannot create the staging directory"
+    work="$(/usr/bin/mktemp -d "$staging_root/root-install.XXXXXX")" || fail "appfolder-root-install cannot create a temporary directory"
+    extract="$work/extract"
+    files_list="$work/files"
+    staged_list="$work/staged"
+    created_list="$work/created_dirs"
+    /usr/bin/mkdir -p -- "$extract"
+    : > "$files_list"
+    : > "$staged_list"
+    : > "$created_list"
+    tab="$(printf '\t')"
+
+    # Per-file ownership only: a recursive chown over a shared root directory
+    # is never performed.
+    set_root_owner() {
+        /usr/bin/chown root:root -- "$1"
+    }
+    # Creates a target's parent directories, recording only the ones that did
+    # not exist so rollback can remove them when they are still empty.
+    ensure_parent_dirs() {
+        _ep_parent="${1%/*}"
+        [ -n "$_ep_parent" ] || _ep_parent="/"
+        _ep_missing=""
+        _ep_dir="$_ep_parent"
+        while [ ! -e "$_ep_dir" ]; do
+            _ep_missing="$_ep_missing$_ep_dir
+"
+            _ep_next="${_ep_dir%/*}"
+            [ -n "$_ep_next" ] || _ep_next="/"
+            if [ "$_ep_next" = "$_ep_dir" ]; then
+                break
+            fi
+            _ep_dir="$_ep_next"
+        done
+        /usr/bin/mkdir -p -- "$_ep_parent" || return 1
+        if [ -n "$_ep_missing" ]; then
+            printf '%s' "$_ep_missing" >> "$created_list"
+        fi
+        return 0
+    }
+    # Rollback removes only staging files and still-empty created directories;
+    # nothing already placed is ever deleted.
+    root_install_abort() {
+        echo "autopacx-helper: $1" >&2
+        while IFS= read -r _ab_stage; do
+            [ -n "$_ab_stage" ] || continue
+            /usr/bin/rm -f -- "$_ab_stage" 2>/dev/null || true
+        done < "$staged_list"
+        while IFS= read -r _ab_dir; do
+            [ -n "$_ab_dir" ] || continue
+            /usr/bin/rmdir -- "$_ab_dir" 2>/dev/null || true
+        done < "$created_list"
+        exit 2
+    }
+
+    shift 4
+    primary_target=""
+    while [ "$#" -gt 0 ]; do
+        _arg="$1"
+        shift
+        case "$_arg" in
+            file:*) _member="${_arg#file:}" ;;
+            *) fail "appfolder-root-install file argument must start with file:" ;;
+        esac
+        valid_relpath "$_member" || fail "appfolder-root-install file path must be relative without .. or backslashes"
+        case "/$_member/" in
+            *//* | */./*) fail "appfolder-root-install file path must be relative without .. or backslashes" ;;
+        esac
+        if [ -n "$strip_prefix" ]; then
+            _prefix_slash="$strip_prefix/"
+            case "$_member" in
+                "$_prefix_slash"*) _rel="${_member#"$_prefix_slash"}" ;;
+                *) fail "appfolder-root-install member is not under the strip prefix" ;;
+            esac
+        else
+            _rel="$_member"
+        fi
+        valid_relpath "$_rel" || fail "appfolder-root-install file path must be relative without .. or backslashes"
+        case "/$_rel/" in
+            *//* | */./*) fail "appfolder-root-install file path must be relative without .. or backslashes" ;;
+        esac
+        _target="/$_rel"
+        valid_root_target "$_target" || fail "appfolder-root-install target is outside the allowed install directories"
+        if [ -z "$primary_target" ]; then
+            primary_target="$_target"
+        fi
+        printf '%s\t%s\n' "$_member" "$_target" >> "$files_list"
+    done
+
+    list_archive_members "$archive_src" > "$work/members" || fail "appfolder-root-install could not list the archive members"
+    while IFS= read -r _member || [ -n "$_member" ]; do
+        valid_relpath "$_member" || fail "appfolder-root-install archive member escapes the extraction directory"
+    done < "$work/members"
+
+    case "$archive_src" in
+        *.tar.gz | *.tgz | *.tar.xz | *.txz | *.tar.bz2 | *.tbz2 | *.tar.zst | *.tar)
+            /usr/bin/tar --no-same-owner --no-same-permissions -xf "$archive_src" -C "$extract" || fail "appfolder-root-install could not extract the archive"
+            ;;
+        *.zip)
+            /usr/bin/unzip -q -o "$archive_src" -d "$extract" || fail "appfolder-root-install could not extract the archive"
+            ;;
+        *)
+            fail "appfolder-root-install unsupported archive format"
+            ;;
+    esac
+
+    _member_check=0
+    case "$archive_src" in
+        *.zip)
+            /usr/bin/python3 - "$archive_src" <<'CONTROL_CHECK' || _member_check=$?
+import sys
+import zipfile
+
+try:
+    archive = zipfile.ZipFile(sys.argv[1])
+except zipfile.BadZipFile:
+    sys.exit(1)
+with archive:
+    names = [info.filename for info in archive.infolist()]
+if any(ord(c) < 0x20 or ord(c) == 0x7F for name in names for c in name):
+    sys.exit(3)
+CONTROL_CHECK
+            if [ "$_member_check" -eq 3 ]; then
+                fail "appfolder-root-install archive contains a member with control characters"
+            fi
+            [ "$_member_check" -eq 0 ] || fail "appfolder-root-install could not list the archive members"
+            ;;
+        *)
+            /usr/bin/tar -tf "$archive_src" > /dev/null || fail "appfolder-root-install could not list the archive members"
+            ;;
+    esac
+
+    /usr/bin/find "$extract" ! -type f ! -type d ! -type l -delete || fail "appfolder-root-install could not drop special archive members"
+    /usr/bin/find "$extract" -type l > "$work/symlinks"
+    [ ! -s "$work/symlinks" ] || fail "appfolder-root-install archive contains a symlink member"
+
+    if [ -n "$strip_prefix" ]; then
+        [ -d "$extract/$strip_prefix" ] || fail "appfolder-root-install strip prefix is not a directory in the archive"
+    fi
+
+    while IFS="$tab" read -r _member _target; do
+        [ -n "$_member" ] || continue
+        [ ! -L "$extract/$_member" ] || root_install_abort "appfolder-root-install member is a symlink"
+        [ -f "$extract/$_member" ] || root_install_abort "appfolder-root-install member is not a regular file in the archive"
+    done < "$files_list"
+
+    # Phase 1: copy every member and the desktop entry to <path>.autopacx-new
+    # next to its target. Nothing is renamed into place yet.
+    while IFS="$tab" read -r _member _target; do
+        [ -n "$_member" ] || continue
+        _real_target="$ROOT_DEST_PREFIX$_target"
+        if [ -L "$_real_target" ]; then
+            root_install_abort "appfolder-root-install target exists and is a symlink"
+        fi
+        if [ -d "$_real_target" ]; then
+            root_install_abort "appfolder-root-install target exists and is a directory"
+        fi
+        ensure_parent_dirs "$_real_target" || root_install_abort "appfolder-root-install cannot create the target directory"
+        _stage="$_real_target.autopacx-new"
+        printf '%s\n' "$_stage" >> "$staged_list"
+        /usr/bin/cp -f -- "$extract/$_member" "$_stage" || root_install_abort "appfolder-root-install could not stage the file"
+        set_root_owner "$_stage" || root_install_abort "appfolder-root-install could not set file ownership"
+        if [ -x "$extract/$_member" ]; then
+            /usr/bin/chmod 755 -- "$_stage" || root_install_abort "appfolder-root-install could not set file mode"
+        else
+            /usr/bin/chmod 644 -- "$_stage" || root_install_abort "appfolder-root-install could not set file mode"
+        fi
+    done < "$files_list"
+
+    exec_quoted="$(printf '%s' "$primary_target" | /usr/bin/sed -e 's/[\\"]/\\&/g')"
+    default_name="${primary_target##*/}"
+    _have_type=""
+    _have_name=""
+    _have_terminal=""
+    {
+        printf '%s\n' "[Desktop Entry]"
+        printf 'Exec="%s" %%U\n' "$exec_quoted"
+        _group=""
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            _now="$_line"
+            case "$_now" in
+                \[*\]) _group="$_now"; continue ;;
+            esac
+            [ "$_group" = "[Desktop Entry]" ] || continue
+            case "$_now" in
+                '' | '#'*) continue ;;
+            esac
+            _key="${_now%%=*}"
+            [ "$_key" != "$_now" ] || continue
+            case "$_key" in
+                Type | Name | GenericName | Comment | Icon | Categories | Keywords | MimeType | StartupNotify | StartupWMClass | Terminal | Path | NoDisplay) ;;
+                *) continue ;;
+            esac
+            case "$_key" in
+                Type) _have_type="1" ;;
+                Name) _have_name="1" ;;
+                Terminal) _have_terminal="1" ;;
+            esac
+            printf '%s\n' "$_now"
+        done < "$desktop_src"
+        [ -n "$_have_type" ] || printf '%s\n' "Type=Application"
+        [ -n "$_have_name" ] || printf 'Name=%s\n' "$default_name"
+        [ -n "$_have_terminal" ] || printf '%s\n' "Terminal=false"
+    } > "$work/desktop" || root_install_abort "appfolder-root-install could not rebuild the desktop entry"
+
+    _real_desktop="$ROOT_DEST_PREFIX$desktop_dest"
+    if [ -L "$_real_desktop" ]; then
+        root_install_abort "appfolder-root-install desktop destination exists and is a symlink"
+    fi
+    if [ -d "$_real_desktop" ]; then
+        root_install_abort "appfolder-root-install desktop destination exists and is a directory"
+    fi
+    ensure_parent_dirs "$_real_desktop" || root_install_abort "appfolder-root-install cannot create the desktop directory"
+    _desktop_stage="$_real_desktop.autopacx-new"
+    printf '%s\n' "$_desktop_stage" >> "$staged_list"
+    /usr/bin/cp -f -- "$work/desktop" "$_desktop_stage" || root_install_abort "appfolder-root-install could not stage the desktop entry"
+    set_root_owner "$_desktop_stage" || root_install_abort "appfolder-root-install could not set desktop entry ownership"
+    /usr/bin/chmod 644 -- "$_desktop_stage" || root_install_abort "appfolder-root-install could not set desktop entry mode"
+
+    # Phase 2: only now that every copy succeeded, rename each staging file
+    # into place. Per-file rename(2) keeps each target either old or new.
+    while IFS= read -r _stage_path; do
+        [ -n "$_stage_path" ] || continue
+        _final_path="${_stage_path%.autopacx-new}"
+        [ ! -d "$_final_path" ] || root_install_abort "appfolder-root-install target exists and is a directory"
+        /usr/bin/mv -f -- "$_stage_path" "$_final_path" || root_install_abort "appfolder-root-install could not place the file"
+    done < "$staged_list"
+    ;;
+
+appfolder-root-remove)
+    [ "$#" -ge 1 ] || fail "appfolder-root-remove expects at least one <kind>:<path> argument"
+    # Pass 1: validate every argument before touching the filesystem (fail
+    # closed). Groups must arrive in order: files, links, then dirs last so
+    # deepest-first pruning sees their files already unlinked.
+    rr_last_rank=0
+    for rr_arg in "$@"; do
+        case "$rr_arg" in
+            file:*) rr_rank=1; rr_path="${rr_arg#file:}" ;;
+            link:*) rr_rank=2; rr_path="${rr_arg#link:}" ;;
+            dir:*) rr_rank=3; rr_path="${rr_arg#dir:}" ;;
+            *) fail "appfolder-root-remove argument must start with file:, link: or dir:" ;;
+        esac
+        [ "$rr_rank" -ge "$rr_last_rank" ] || fail "appfolder-root-remove arguments must be grouped file:, link:, dir: in that order"
+        rr_last_rank="$rr_rank"
+        rr_shape_rc=0
+        valid_root_remove_shape "$rr_path" || rr_shape_rc=$?
+        case "$rr_shape_rc" in
+            0) ;;
+            1) fail "appfolder-root-remove paths must be absolute paths" ;;
+            2) fail "appfolder-root-remove path must not be /" ;;
+            3) fail "appfolder-root-remove path must not contain empty, . or .. segments" ;;
+            4) fail "appfolder-root-remove path must not be a top-level directory" ;;
+        esac
+        valid_root_target "$rr_path" || fail "appfolder-root-remove path is outside the allowed install directories"
+    done
+    # Pass 2: unlink file: and link: entries (lstat, never following a symlink),
+    # then prune dir: entries with rmdir-if-empty only. A non-empty or missing
+    # directory is kept silently (exit 0); no directory is ever removed
+    # recursively.
+    for rr_arg in "$@"; do
+        case "$rr_arg" in
+            file:* | link:*)
+                rr_path="${rr_arg#*:}"
+                rr_real="$ROOT_DEST_PREFIX$rr_path"
+                if [ -d "$rr_real" ] && [ ! -L "$rr_real" ]; then
+                    fail "appfolder-root-remove refuses to remove a directory as a file"
+                fi
+                /usr/bin/rm -f -- "$rr_real"
+                ;;
+            dir:*)
+                rr_path="${rr_arg#dir:}"
+                rr_real="$ROOT_DEST_PREFIX$rr_path"
+                if [ -L "$rr_real" ] || [ ! -d "$rr_real" ]; then
+                    continue
+                fi
+                /usr/bin/rmdir -- "$rr_real" 2>/dev/null || true
+                ;;
+        esac
+    done
     ;;
 
 appfolder-remove)
